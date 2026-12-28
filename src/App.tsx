@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   Activity,
   Scan,
@@ -11,7 +11,9 @@ import {
   Trophy,
   ShieldCheck,
   Lock,
+  Cloud,
 } from 'lucide-react';
+import type { Session } from '@supabase/supabase-js';
 import {
   initialClients,
   ClientDataset,
@@ -19,6 +21,8 @@ import {
   isPrivateBuild,
 } from './types/bionic';
 import { PHYSIQUE_PRESETS, computeBenchmarkForClient } from './data/presets';
+import { supabase, SUPABASE_URL } from './lib/supabase';
+import { loadLiveVaultClient } from './lib/liveWithingsAdapter';
 import { OverviewTab } from './components/OverviewTab';
 import { BodyScanTab } from './components/BodyScanTab';
 import { SleepRecoveryTab } from './components/SleepRecoveryTab';
@@ -26,6 +30,7 @@ import { CardioClinicalTab } from './components/CardioClinicalTab';
 import { ProtocolTab } from './components/ProtocolTab';
 import { ClientRosterModal } from './components/ClientRosterModal';
 import { PhysiquePickerModal } from './components/PhysiquePickerModal';
+import { PrivateVaultModal } from './components/PrivateVaultModal';
 
 type TabId = 'overview' | 'body' | 'sleep' | 'cardio' | 'protocol';
 
@@ -42,14 +47,18 @@ const NAV_ITEMS: Array<{
 ];
 
 const CUSTOM_CLIENTS_KEY = 'project_bionic_custom_clients_v1';
-
-// Quick-access top-bar preset pills (plus "All 7 Presets" modal trigger)
 const QUICK_PRESETS: BenchmarkId[] = ['casinoRoyale', 'americanPsycho', 'batmanBegins', 'fightClub'];
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('overview');
   const [rosterOpen, setRosterOpen] = useState(false);
   const [physiqueModalOpen, setPhysiqueModalOpen] = useState(false);
+  const [vaultOpen, setVaultOpen] = useState(false);
+
+  // Supabase Private Vault Auth + Live Withings Client
+  const [session, setSession] = useState<Session | null>(null);
+  const [liveVaultClient, setLiveVaultClient] = useState<ClientDataset | null>(null);
+  const [withingsBanner, setWithingsBanner] = useState<string | null>(null);
 
   const [customClients, setCustomClients] = useState<ClientDataset[]>(() => {
     try {
@@ -61,11 +70,86 @@ export default function App() {
   });
 
   const allClients = useMemo(
-    () => [...initialClients, ...customClients],
-    [customClients]
+    () => (liveVaultClient ? [liveVaultClient, ...initialClients, ...customClients] : [...initialClients, ...customClients]),
+    [liveVaultClient, customClients]
   );
 
-  const [activeClientId, setActiveClientId] = useState<string>(allClients[0].clientId);
+  const [activeClientId, setActiveClientId] = useState<string>(initialClients[0].clientId);
+
+  const refreshVaultData = useCallback(async (sess: Session | null) => {
+    if (!sess?.user) {
+      setLiveVaultClient(null);
+      return;
+    }
+    const client = await loadLiveVaultClient(sess.user.id, sess.user.email ?? '');
+    if (client) {
+      setLiveVaultClient(client);
+      setActiveClientId(client.clientId);
+    }
+  }, []);
+
+  // Listen for Supabase session changes + handle ?withings=connected callback
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => {
+      setSession(data.session);
+      if (data.session) {
+        refreshVaultData(data.session);
+      }
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+      setSession(nextSession);
+      if (nextSession) {
+        refreshVaultData(nextSession);
+      } else {
+        setLiveVaultClient(null);
+        setActiveClientId(initialClients[0].clientId);
+      }
+    });
+
+    return () => listener.subscription.unsubscribe();
+  }, [refreshVaultData]);
+
+  // Detect return from Withings OAuth2 callback & trigger automatic first sync!
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const wStatus = params.get('withings');
+    if (!wStatus) return;
+
+    const detail = params.get('detail');
+    window.history.replaceState({}, document.title, window.location.pathname);
+
+    if (wStatus === 'connected') {
+      setVaultOpen(true);
+      setWithingsBanner('Withings account connected! Running your first live API sync...');
+      supabase.auth.getSession().then(async ({ data }) => {
+        const token = data.session?.access_token;
+        if (!token) return;
+        try {
+          const resp = await fetch(`${SUPABASE_URL}/functions/v1/withings-sync`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ daysBack: 730 }),
+          });
+          const j = await resp.json();
+          if (j?.ok) {
+            setWithingsBanner(
+              `Live sync complete! Loaded ${j.counts.measurements} measurements, ${j.counts.sleep} sleep nights, ${j.counts.activities} step days.`
+            );
+            await refreshVaultData(data.session);
+          }
+        } catch {
+          // user can click Sync Live Data Now inside modal
+        }
+      });
+    } else if (wStatus === 'error' || wStatus === 'denied') {
+      setVaultOpen(true);
+      setWithingsBanner(`Withings authorization ${wStatus}${detail ? `: ${detail}` : ''}`);
+    }
+  }, [refreshVaultData]);
 
   const activeClient = useMemo(
     () => allClients.find((c) => c.clientId === activeClientId) ?? allClients[0],
@@ -78,7 +162,6 @@ export default function App() {
     Record<string, { weight: number; bfPct: number; muscleMass: number; date: string }>
   >({});
 
-  // Load any saved weigh-in override for the active client
   useEffect(() => {
     try {
       const saved = localStorage.getItem(`project_bionic_weighins_${activeClient.clientId}`);
@@ -128,8 +211,8 @@ export default function App() {
       {/* TOP TELEMETRY COMMAND BAR */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#06090F]/90 backdrop-blur-xl">
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-          {/* Brand + Client Switcher Button */}
-          <div className="flex flex-wrap items-center gap-3">
+          {/* Brand + Client Switcher + Private Vault Button */}
+          <div className="flex flex-wrap items-center gap-2.5">
             <div className="flex items-center gap-2.5">
               <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 flex items-center justify-center shadow-lg shadow-cyan-500/20">
                 <Cpu className="w-5 h-5 text-slate-950" />
@@ -139,7 +222,11 @@ export default function App() {
                   <h1 className="text-base sm:text-lg font-display font-bold tracking-tight text-white">
                     PROJECT <span className="text-cyan-400">BIONIC</span>
                   </h1>
-                  {isPrivateBuild ? (
+                  {liveVaultClient && activeClient.clientId === liveVaultClient.clientId ? (
+                    <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 flex items-center gap-1">
+                      <Cloud className="w-2.5 h-2.5" /> LIVE WITHINGS API
+                    </span>
+                  ) : isPrivateBuild ? (
                     <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/35 flex items-center gap-1">
                       <Lock className="w-2.5 h-2.5" /> LOCAL PRIVATE
                     </span>
@@ -150,7 +237,7 @@ export default function App() {
                   )}
                 </div>
                 <div className="text-[11px] font-mono-num text-slate-400">
-                  Biometric Transformation Telemetry · {allClients.length} Clients Loaded
+                  Biometric Telemetry · {allClients.length} Profiles
                 </div>
               </div>
             </div>
@@ -158,21 +245,34 @@ export default function App() {
             {/* Active Client Database Trigger */}
             <button
               onClick={() => setRosterOpen(true)}
-              className="ml-0 sm:ml-2 px-3 py-1.5 rounded-xl bg-slate-900/95 hover:bg-slate-800/90 border border-cyan-500/30 text-left flex items-center gap-2.5 transition cursor-pointer"
+              className="px-3 py-1.5 rounded-xl bg-slate-900/95 hover:bg-slate-800/90 border border-cyan-500/30 text-left flex items-center gap-2 transition cursor-pointer"
             >
               <div className="w-7 h-7 rounded-lg bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center text-cyan-300">
                 <Users className="w-3.5 h-3.5" />
               </div>
               <div>
-                <div className="text-xs font-display font-bold text-white flex items-center gap-1.5">
+                <div className="text-xs font-display font-bold text-white flex items-center gap-1">
                   {activeClient.profile.name}
                   <ChevronDown className="w-3.5 h-3.5 text-cyan-400" />
                 </div>
                 <div className="text-[10px] font-mono-num text-slate-400">
                   {activeClient.profile.age}{activeClient.profile.gender[0].toUpperCase()} · {activeClient.profile.heightM}m ·{' '}
-                  <span className="text-cyan-300">Switch / Add Client</span>
+                  <span className="text-cyan-300">Switch</span>
                 </div>
               </div>
+            </button>
+
+            {/* Private Cloud Vault / Withings API Button */}
+            <button
+              onClick={() => setVaultOpen(true)}
+              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 border transition cursor-pointer ${
+                session
+                  ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-400/40 text-emerald-200'
+                  : 'bg-slate-900/95 hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+            >
+              <Lock className="w-3.5 h-3.5 text-cyan-400" />
+              {session ? 'My Vault & Sync' : 'Private Vault Login'}
             </button>
           </div>
 
@@ -206,7 +306,7 @@ export default function App() {
                 }`}
               >
                 <Trophy className="w-3 h-3" />
-                {!isQuickPreset ? activeBenchmark.shortName : `All ${PHYSIQUE_PRESETS.length} Presets`}
+                {!isQuickPreset ? activeBenchmark.shortName : `All ${PHYSIQUE_PRESETS.length}`}
                 <ChevronDown className="w-3 h-3" />
               </button>
             </div>
@@ -268,8 +368,8 @@ export default function App() {
       <footer className="border-t border-slate-800/70 py-4 px-6 text-center text-[11px] font-mono-num text-slate-500">
         PROJECT BIONIC //{' '}
         {activeClient.isDemo
-          ? 'Synthetic Sham Client Database (Zero real user health data in web build)'
-          : 'LOCAL PRIVATE MODE — Never deploy private telemetry'}{' '}
+          ? 'Synthetic Sham Client Database · Log into Private Vault for live Withings API sync'
+          : 'Private Telemetry Mode (RLS-Protected)'}{' '}
         · Informational fitness telemetry, not medical advice.
       </footer>
 
@@ -289,6 +389,14 @@ export default function App() {
         activeId={benchmarkId}
         onSelect={setBenchmarkId}
         client={activeClient}
+      />
+
+      <PrivateVaultModal
+        isOpen={vaultOpen}
+        onClose={() => setVaultOpen(false)}
+        session={session}
+        withingsBanner={withingsBanner}
+        onVaultSynced={() => refreshVaultData(session)}
       />
     </div>
   );
