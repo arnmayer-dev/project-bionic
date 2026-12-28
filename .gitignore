@@ -1,0 +1,14 @@
+# Dependencies & Build
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# STRICT PRIVACY EXCLUSION — NEVER COMMIT PERSONAL HEALTH DATA
+raw_data/
+src/data/bionic_data.json
+src/data/privateClientLoader.ts
+scripts/build_data.py
+*.zip
+.env
+.env.local
