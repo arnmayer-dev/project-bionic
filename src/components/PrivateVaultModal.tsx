@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   X,
   Lock,
@@ -8,10 +8,12 @@ import {
   ExternalLink,
   Copy,
   Check,
-  KeyRound,
   AlertCircle,
   CheckCircle2,
-  Link2,
+  Smartphone,
+  RotateCw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase, SUPABASE_URL, WITHINGS_CALLBACK_URL } from '../lib/supabase';
@@ -22,6 +24,12 @@ interface PrivateVaultModalProps {
   session: Session | null;
   withingsBanner?: string | null;
   onVaultSynced: () => Promise<void>;
+}
+
+function generateSecretKey(): string {
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  return 'bionic_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
@@ -41,28 +49,59 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
   const [authMsg, setAuthMsg] = useState<{ type: 'error' | 'ok'; text: string } | null>(null);
 
+  // Apple Health Auto-Sync state
+  const [ingestKey, setIngestKey] = useState<string | null>(null);
+  const [lastIngestedAt, setLastIngestedAt] = useState<string | null>(null);
+  const [lastSummary, setLastSummary] = useState<{
+    measurements?: number;
+    sleep?: number;
+    activities?: number;
+    workouts?: number;
+  } | null>(null);
+  const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [refreshingData, setRefreshingData] = useState(false);
+  const [rotatingKey, setRotatingKey] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  // Collapsible Direct Withings API state
+  const [showWithingsApi, setShowWithingsApi] = useState(false);
   const [secretsConfigured, setSecretsConfigured] = useState<boolean | null>(null);
   const [profileConnected, setProfileConnected] = useState(false);
-  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
-  const [syncing, setSyncing] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-  const [syncResult, setSyncResult] = useState<string | null>(null);
+  const [syncingWithings, setSyncingWithings] = useState(false);
+  const [connectingWithings, setConnectingWithings] = useState(false);
   const [copiedCb, setCopiedCb] = useState(false);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    // Check if Withings Client ID & Secret are configured in Supabase Edge Function Secrets
-    fetch(`${SUPABASE_URL}/functions/v1/withings-connect`)
-      .then((r) => r.json())
-      .then((d) => setSecretsConfigured(Boolean(d?.configured)))
-      .catch(() => setSecretsConfigured(null));
-  }, [isOpen]);
+  const ensureIngestKey = useCallback(async (userId: string) => {
+    const { data } = await supabase
+      .from('bionic_ingest_keys')
+      .select('api_key, last_ingested_at, last_summary')
+      .eq('user_id', userId)
+      .maybeSingle();
+
+    if (data?.api_key) {
+      setIngestKey(data.api_key);
+      setLastIngestedAt(data.last_ingested_at ?? null);
+      setLastSummary(data.last_summary ?? null);
+      return;
+    }
+
+    const freshKey = generateSecretKey();
+    const { data: inserted } = await supabase
+      .from('bionic_ingest_keys')
+      .upsert({ user_id: userId, api_key: freshKey }, { onConflict: 'user_id' })
+      .select('api_key, last_ingested_at, last_summary')
+      .maybeSingle();
+
+    setIngestKey(inserted?.api_key ?? freshKey);
+  }, []);
 
   useEffect(() => {
     if (!isOpen || !session?.user) return;
+    ensureIngestKey(session.user.id);
+
     supabase
       .from('bionic_profiles')
-      .select('display_name, height_m, dob, withings_connected, last_synced_at')
+      .select('display_name, height_m, dob, withings_connected')
       .eq('user_id', session.user.id)
       .maybeSingle()
       .then(({ data }) => {
@@ -71,12 +110,23 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
           setHeightM(String(data.height_m ?? 1.84));
           setDob(String(data.dob ?? '1980-01-01'));
           setProfileConnected(Boolean(data.withings_connected));
-          setLastSyncedAt(data.last_synced_at ?? null);
         }
       });
-  }, [isOpen, session, withingsBanner]);
+  }, [isOpen, session, withingsBanner, ensureIngestKey]);
+
+  useEffect(() => {
+    if (!isOpen || !showWithingsApi) return;
+    fetch(`${SUPABASE_URL}/functions/v1/withings-connect`)
+      .then((r) => r.json())
+      .then((d) => setSecretsConfigured(Boolean(d?.configured)))
+      .catch(() => setSecretsConfigured(null));
+  }, [isOpen, showWithingsApi]);
 
   if (!isOpen) return null;
+
+  const appleHealthWebhookUrl = ingestKey
+    ? `${SUPABASE_URL}/functions/v1/apple-health-ingest?key=${ingestKey}`
+    : '';
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -84,9 +134,11 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
     setAuthMsg(null);
     try {
       if (authMode === 'signup') {
+        const redirect = `${window.location.origin}${window.location.pathname}`;
         const { data, error } = await supabase.auth.signUp({
           email: email.trim(),
           password,
+          options: { emailRedirectTo: redirect },
         });
         if (error) throw error;
         if (data.session?.user) {
@@ -103,7 +155,7 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
         } else {
           setAuthMsg({
             type: 'ok',
-            text: 'Account created! Check your email to confirm your address, then sign in.',
+            text: 'Account created! Check your email to confirm, then sign in.',
           });
         }
       } else {
@@ -121,6 +173,31 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
     }
   };
 
+  const handleRotateKey = async () => {
+    if (!session?.user) return;
+    setRotatingKey(true);
+    const nextKey = generateSecretKey();
+    await supabase
+      .from('bionic_ingest_keys')
+      .upsert(
+        { user_id: session.user.id, api_key: nextKey, updated_at: new Date().toISOString() },
+        { onConflict: 'user_id' }
+      );
+    setIngestKey(nextKey);
+    setRotatingKey(false);
+    setStatusMsg('Generated a new private webhook key. Paste the updated URL into Health Auto Export.');
+  };
+
+  const handleRefreshVault = async () => {
+    if (!session?.user) return;
+    setRefreshingData(true);
+    setStatusMsg(null);
+    await ensureIngestKey(session.user.id);
+    await onVaultSynced();
+    setRefreshingData(false);
+    setStatusMsg('Refreshed telemetry from your Private Cloud Vault!');
+  };
+
   const handleSaveProfile = async () => {
     if (!session?.user) return;
     await supabase.from('bionic_profiles').upsert(
@@ -133,14 +210,13 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
       },
       { onConflict: 'user_id' }
     );
-    setSyncResult('Profile settings saved.');
+    setStatusMsg('Profile settings saved.');
     await onVaultSynced();
   };
 
   const handleConnectWithings = async () => {
     if (!session?.access_token) return;
-    setConnecting(true);
-    setSyncResult(null);
+    setConnectingWithings(true);
     try {
       const cleanReturnUrl = `${window.location.origin}${window.location.pathname}`;
       const resp = await fetch(`${SUPABASE_URL}/functions/v1/withings-connect`, {
@@ -153,23 +229,20 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
       });
       const json = await resp.json();
       if (!resp.ok || !json.authorizeUrl) {
-        setSyncResult(
-          json?.message || json?.error || 'Could not start Withings OAuth flow.'
-        );
+        setStatusMsg(json?.message || json?.error || 'Could not start Withings OAuth flow.');
         return;
       }
       window.location.href = json.authorizeUrl;
     } catch (err: any) {
-      setSyncResult(String(err?.message ?? err));
+      setStatusMsg(String(err?.message ?? err));
     } finally {
-      setConnecting(false);
+      setConnectingWithings(false);
     }
   };
 
-  const handleSyncNow = async () => {
+  const handleSyncWithings = async () => {
     if (!session?.access_token) return;
-    setSyncing(true);
-    setSyncResult(null);
+    setSyncingWithings(true);
     try {
       const resp = await fetch(`${SUPABASE_URL}/functions/v1/withings-sync`, {
         method: 'POST',
@@ -181,27 +254,19 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
       });
       const json = await resp.json();
       if (!resp.ok || !json.ok) {
-        setSyncResult(json?.error || 'Sync failed — reconnect Withings if token expired.');
+        setStatusMsg(json?.error || 'Sync failed.');
         return;
       }
       const c = json.counts;
-      setLastSyncedAt(json.syncedAt);
-      setProfileConnected(true);
-      setSyncResult(
-        `Synced live from Withings API: ${c.measurements} measurements, ${c.sleep} sleep nights, ${c.activities} step days, ${c.workouts} workouts!`
+      setStatusMsg(
+        `Synced Withings API: ${c.measurements} measurements, ${c.sleep} sleep nights, ${c.activities} step days.`
       );
       await onVaultSynced();
     } catch (err: any) {
-      setSyncResult(String(err?.message ?? err));
+      setStatusMsg(String(err?.message ?? err));
     } finally {
-      setSyncing(false);
+      setSyncingWithings(false);
     }
-  };
-
-  const copyCallback = () => {
-    navigator.clipboard.writeText(WITHINGS_CALLBACK_URL);
-    setCopiedCb(true);
-    setTimeout(() => setCopiedCb(false), 2000);
   };
 
   return (
@@ -216,7 +281,7 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
             </h2>
             <p className="text-xs text-slate-400 mt-0.5 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
-              RLS-protected Supabase Postgres · Live Withings OAuth2 API sync
+              RLS-protected Supabase Postgres · Live Apple Health Auto-Sync
             </p>
           </div>
           <button
@@ -236,7 +301,6 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
           )}
 
           {!session ? (
-            /* AUTH VIEW */
             <div className="space-y-4">
               <div className="flex bg-slate-900 p-1 rounded-xl border border-slate-800 text-xs">
                 <button
@@ -351,14 +415,10 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                       : 'Create Private Vault Account'}
                 </button>
               </form>
-
-              <p className="text-[11px] text-slate-500 leading-relaxed">
-                Public visitors only see sham demo clients. Signing in unlocks your encrypted Supabase tables protected by strict owner-only Row-Level Security (`auth.uid() = user_id`).
-              </p>
             </div>
           ) : (
-            /* SIGNED-IN VAULT & WITHINGS API VIEW */
-            <div className="space-y-5">
+            <div className="space-y-4">
+              {/* Signed-In Header */}
               <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-900/80 border border-emerald-500/25">
                 <div>
                   <div className="text-xs font-semibold text-emerald-300 flex items-center gap-1.5">
@@ -379,104 +439,95 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                 </button>
               </div>
 
-              {/* Withings Live API Integration Card */}
-              <div className="p-4 rounded-2xl bg-slate-950/80 border border-cyan-500/30 space-y-3.5">
-                <div className="flex items-center justify-between">
+              {/* PRIMARY: IPHONE APPLE HEALTH AUTO-SYNC */}
+              <div className="p-4 rounded-2xl bg-slate-950/85 border border-cyan-500/35 space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-display font-bold text-white flex items-center gap-2">
-                    <Link2 className="w-4 h-4 text-cyan-400" />
-                    Withings OAuth2 Live API
+                    <Smartphone className="w-4 h-4 text-cyan-400" />
+                    iPhone Apple Health Live Auto-Sync
                   </h3>
-                  <span
-                    className={`text-[10px] font-mono-num px-2 py-0.5 rounded-md border ${
-                      profileConnected
-                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                        : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
-                    }`}
-                  >
-                    {profileConnected ? 'CONNECTED' : 'NOT LINKED YET'}
+                  <span className="text-[10px] font-mono-num px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    {lastIngestedAt ? 'LIVE SYNCED' : 'READY TO CONNECT'}
                   </span>
                 </div>
 
-                {secretsConfigured === false && (
-                  <div className="p-3 rounded-xl bg-amber-950/40 border border-amber-500/35 text-xs text-amber-200 space-y-2">
-                    <div className="font-semibold flex items-center gap-1.5">
-                      <KeyRound className="w-3.5 h-3.5" /> One-Time Withings Developer Keys Needed
-                    </div>
-                    <p className="text-[11px] text-amber-100/80 leading-relaxed">
-                      Add <code className="text-cyan-300">WITHINGS_CLIENT_ID</code> and{' '}
-                      <code className="text-cyan-300">WITHINGS_CLIENT_SECRET</code> in your Supabase Edge Function secrets after registering a free app at{' '}
-                      <a
-                        href="https://developer.withings.com/"
-                        target="_blank"
-                        rel="noreferrer"
-                        className="underline text-cyan-300 inline-flex items-center gap-0.5"
-                      >
-                        developer.withings.com <ExternalLink className="w-2.5 h-2.5" />
-                      </a>
-                      .
-                    </p>
-                  </div>
-                )}
+                <p className="text-xs text-slate-400 leading-relaxed">
+                  Automatically streams <strong className="text-slate-200">Withings Body Scan, Sleep Mat, Garmin, Apple Watch, Renpho &amp; Hilo</strong> from Apple Health via the iOS <strong className="text-cyan-300">Health Auto Export</strong> app — zero Withings API Terms required.
+                </p>
 
                 <div>
-                  <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1">
-                    Withings OAuth2 Callback URL (paste into Withings Developer Portal)
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                      Your Private REST API Webhook URL (Keep Secret)
+                    </span>
+                    <button
+                      disabled={rotatingKey}
+                      onClick={handleRotateKey}
+                      className="text-[10px] text-slate-400 hover:text-cyan-300 flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCw className={`w-2.5 h-2.5 ${rotatingKey ? 'animate-spin' : ''}`} />
+                      Rotate Key
+                    </button>
                   </div>
                   <div className="flex items-center gap-2">
                     <code className="flex-1 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono-num text-cyan-300 truncate">
-                      {WITHINGS_CALLBACK_URL}
+                      {appleHealthWebhookUrl || 'Generating private key...'}
                     </code>
                     <button
-                      onClick={copyCallback}
-                      className="px-2.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 flex items-center gap-1 cursor-pointer shrink-0"
+                      disabled={!appleHealthWebhookUrl}
+                      onClick={() => {
+                        navigator.clipboard.writeText(appleHealthWebhookUrl);
+                        setCopiedWebhook(true);
+                        setTimeout(() => setCopiedWebhook(false), 2000);
+                      }}
+                      className="px-3 py-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs text-cyan-200 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
                     >
-                      {copiedCb ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedCb ? 'Copied' : 'Copy'}
+                      {copiedWebhook ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedWebhook ? 'Copied' : 'Copy URL'}
                     </button>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                  <button
-                    disabled={connecting || secretsConfigured === false}
-                    onClick={handleConnectWithings}
-                    className="py-2.5 px-3 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/45 text-cyan-200 text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-45"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    {connecting
-                      ? 'Redirecting...'
-                      : profileConnected
-                        ? 'Reconnect Withings'
-                        : 'Connect Withings Account'}
-                  </button>
-
-                  <button
-                    disabled={syncing || !profileConnected}
-                    onClick={handleSyncNow}
-                    className="py-2.5 px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer disabled:opacity-45"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                    {syncing ? 'Pulling Live API...' : 'Sync Live Data Now'}
-                  </button>
+                {/* Setup checklist */}
+                <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-[11px] text-slate-300 space-y-1.5">
+                  <div className="font-semibold text-white">30-Second iPhone Setup (Health Auto Export app):</div>
+                  <div>1. Open <strong>Health Auto Export</strong> → <strong>Automations</strong> → <strong>+ REST API</strong>.</div>
+                  <div>2. Paste your private <strong>URL</strong> above (Format: <strong>JSON v2</strong>, Summarize Data: <strong>ON</strong>).</div>
+                  <div>3. Enable metrics: <strong>Weight, Body Fat %, Lean Body Mass, Sleep Analysis, Steps, Resting HR, HRV, Blood Pressure, VO2 Max, Waist</strong> + Workouts.</div>
+                  <div>4. Tap <strong>Sync / Manual Export</strong> once (last 30–90 days), then click <strong>Refresh Dashboard</strong> below!</div>
                 </div>
 
-                {lastSyncedAt && (
-                  <div className="text-[11px] font-mono-num text-slate-400">
-                    Last live API sync: {new Date(lastSyncedAt).toLocaleString()}
+                {lastIngestedAt && (
+                  <div className="p-2.5 rounded-xl bg-emerald-950/40 border border-emerald-500/30 text-[11px] font-mono-num text-emerald-200">
+                    Last iPhone push: {new Date(lastIngestedAt).toLocaleString()}
+                    {lastSummary && (
+                      <div className="text-emerald-300/80 mt-0.5">
+                        Batch: {lastSummary.measurements ?? 0} body/vitals · {lastSummary.sleep ?? 0} sleep nights · {lastSummary.activities ?? 0} step days · {lastSummary.workouts ?? 0} workouts
+                      </div>
+                    )}
                   </div>
                 )}
 
-                {syncResult && (
-                  <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-200">
-                    {syncResult}
-                  </div>
-                )}
+                <button
+                  disabled={refreshingData}
+                  onClick={handleRefreshVault}
+                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/45 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshingData ? 'animate-spin' : ''}`} />
+                  {refreshingData ? 'Loading Vault Telemetry...' : 'Refresh Dashboard From Live Vault'}
+                </button>
               </div>
+
+              {statusMsg && (
+                <div className="p-2.5 rounded-xl bg-slate-900 border border-cyan-500/30 text-xs text-cyan-200">
+                  {statusMsg}
+                </div>
+              )}
 
               {/* Profile Calibration */}
               <div className="p-4 rounded-2xl bg-slate-900/60 border border-slate-800 space-y-3">
                 <div className="text-xs font-display font-bold text-slate-200">
-                  Vault Profile Settings
+                  Vault Profile Calibration
                 </div>
                 <div className="grid grid-cols-3 gap-2.5">
                   <div>
@@ -514,6 +565,52 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                 >
                   Save Profile
                 </button>
+              </div>
+
+              {/* Optional Collapsible: Direct Withings OAuth2 */}
+              <div className="rounded-2xl bg-slate-900/40 border border-slate-800 overflow-hidden">
+                <button
+                  onClick={() => setShowWithingsApi((v) => !v)}
+                  className="w-full px-4 py-3 text-left text-xs font-semibold text-slate-400 hover:text-slate-200 flex items-center justify-between cursor-pointer"
+                >
+                  <span>Optional: Direct Withings OAuth2 API (Requires B2B Portal)</span>
+                  {showWithingsApi ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                </button>
+                {showWithingsApi && (
+                  <div className="px-4 pb-4 space-y-3 border-t border-slate-800/80 pt-3">
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 text-[10px] font-mono-num text-slate-300 truncate">
+                        {WITHINGS_CALLBACK_URL}
+                      </code>
+                      <button
+                        onClick={() => {
+                          navigator.clipboard.writeText(WITHINGS_CALLBACK_URL);
+                          setCopiedCb(true);
+                          setTimeout(() => setCopiedCb(false), 2000);
+                        }}
+                        className="px-2 py-1.5 rounded-lg bg-slate-800 text-[11px] text-slate-300 cursor-pointer"
+                      >
+                        {copiedCb ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        disabled={connectingWithings || secretsConfigured === false}
+                        onClick={handleConnectWithings}
+                        className="py-2 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-cyan-300 font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+                      >
+                        <ExternalLink className="w-3 h-3" /> Connect Withings
+                      </button>
+                      <button
+                        disabled={syncingWithings || !profileConnected}
+                        onClick={handleSyncWithings}
+                        className="py-2 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-emerald-300 font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${syncingWithings ? 'animate-spin' : ''}`} /> Sync Withings
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}

@@ -224,7 +224,7 @@ export default function App() {
                   </h1>
                   {liveVaultClient && activeClient.clientId === liveVaultClient.clientId ? (
                     <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 flex items-center gap-1">
-                      <Cloud className="w-2.5 h-2.5" /> LIVE WITHINGS API
+                      <Cloud className="w-2.5 h-2.5" /> LIVE CLOUD VAULT
                     </span>
                   ) : isPrivateBuild ? (
                     <span className="text-[10px] font-mono-num px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/35 flex items-center gap-1">

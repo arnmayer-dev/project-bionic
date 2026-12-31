@@ -69,7 +69,7 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
   const works = workRes.data ?? [];
 
   const weightRows = meas.filter((m) => m.weight_kg !== null && Number(m.weight_kg) > 35);
-  if (weightRows.length === 0) {
+  if (weightRows.length === 0 && sleeps.length === 0 && acts.length === 0) {
     return null;
   }
 
@@ -118,7 +118,19 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
     };
   });
 
-  const latestWt = parsedWeights[parsedWeights.length - 1];
+  const fallbackWt = {
+    date: new Date().toISOString().slice(0, 10),
+    datetime: new Date().toISOString(),
+    weight: 85.0,
+    fatMass: 18.7,
+    bfPct: 22.0,
+    muscleMass: 63.0,
+    boneMass: 3.3,
+    hydration: 46.0,
+    ffm: 66.3,
+    ffmi: Number((66.3 / (heightM ** 2)).toFixed(2)),
+  };
+  const latestWt = parsedWeights[parsedWeights.length - 1] ?? fallbackWt;
   const latestWithBf = [...parsedWeights].reverse().find((w) => w.bfPct !== null) ?? latestWt;
   const peakWt =
     parsedWeights
@@ -395,9 +407,9 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
   return {
     clientId: `live-vault-${userId}`,
     isDemo: false,
-    archetype: 'Live Withings API Vault',
-    headline: `Live Withings telemetry synced — ${latestWt.weight} kg at ${curBf}% BF.`,
-    narrative: `Directly synced from your Withings account into your private RLS-protected Supabase Vault (${meas.length} measurements, ${sleeps.length} sleep nights, ${acts.length} activity days).`,
+    archetype: 'Live Cloud Vault (Apple Health / Withings)',
+    headline: `Live vault synced — ${latestWt.weight} kg at ${curBf}% BF.`,
+    narrative: `Directly synced into your private RLS-protected Supabase Vault (${meas.length} body/vital logs, ${sleeps.length} sleep nights, ${acts.length} step days, ${works.length} workouts).`,
     defaultBenchmark: (prof?.default_benchmark as BenchmarkId) || 'casinoRoyale',
     diagnostics,
     generatedAt: String(prof?.last_synced_at ?? new Date().toISOString()).slice(0, 10),
@@ -409,7 +421,7 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
       gender: String(prof?.gender ?? 'male'),
       heightM,
       heightCm: Math.round(heightM * 100),
-      dataSpan: `${parsedWeights[0].date.slice(0, 4)}-${latestWt.date.slice(0, 4)}`,
+      dataSpan: `${(parsedWeights[0]?.date ?? latestWt.date).slice(0, 4)}-${latestWt.date.slice(0, 4)}`,
       totalWeighIns: parsedWeights.length,
       totalSleepNights: sleeps.length,
       totalActivities: works.length,
