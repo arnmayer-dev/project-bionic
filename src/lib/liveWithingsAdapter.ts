@@ -8,6 +8,55 @@ function avg(arr: Array<number | null | undefined>): number | null {
   return Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(2));
 }
 
+async function fetchAllPages<T = any>(
+  table: string,
+  userId: string,
+  orderCol: string,
+  maxRows = 3000
+): Promise<T[]> {
+  const pageSize = 1000;
+  const out: T[] = [];
+  for (let from = 0; from < maxRows; from += pageSize) {
+    const { data, error } = await supabase
+      .from(table)
+      .select('*')
+      .eq('user_id', userId)
+      .order(orderCol, { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error || !data || data.length === 0) break;
+    out.push(...(data as T[]));
+    if (data.length < pageSize) break;
+  }
+  return out;
+}
+
+function normalizeSegmentSnapshot(rawSegs: any, dateStr: string): SegmentSnapshot {
+  const get = (name: string, fallbackM: number, fallbackF: number) => {
+    const s = rawSegs?.[name] ?? {};
+    const m = Number(s.muscle ?? fallbackM);
+    const f = Number(s.fat ?? fallbackF);
+    const ffm = Number(s.ffm ?? Number((m * 1.05).toFixed(1)));
+    const tot = ffm + f;
+    return {
+      muscle: Number(m.toFixed(1)),
+      fat: Number(f.toFixed(1)),
+      ffm: Number(ffm.toFixed(1)),
+      bfPct: tot > 0 ? Number(((f / tot) * 100).toFixed(1)) : 0,
+    };
+  };
+  return {
+    datetime: dateStr,
+    date: dateStr.slice(0, 10),
+    segments: {
+      Torso: get('Torso', 35.0, 11.0),
+      'Left Arm': get('Left Arm', 4.0, 1.0),
+      'Right Arm': get('Right Arm', 4.3, 0.9),
+      'Left leg': get('Left leg', 10.5, 3.1),
+      'Right leg': get('Right leg', 10.9, 3.0),
+    },
+  };
+}
+
 function defaultSegments(totalFat: number, totalMuscle: number, dateStr: string): SegmentSnapshot {
   const seg = (mShare: number, fShare: number) => {
     const m = Number((totalMuscle * mShare).toFixed(1));
@@ -33,41 +82,19 @@ function defaultSegments(totalFat: number, totalMuscle: number, dateStr: string)
   };
 }
 
-export async function loadLiveVaultClient(userId: string, userEmail: string): Promise<ClientDataset | null> {
-  const [profRes, measRes, sleepRes, actRes, workRes] = await Promise.all([
+export async function loadLiveVaultClient(
+  userId: string,
+  userEmail: string
+): Promise<ClientDataset | null> {
+  const [profRes, meas, sleeps, acts, works] = await Promise.all([
     supabase.from('bionic_profiles').select('*').eq('user_id', userId).maybeSingle(),
-    supabase
-      .from('withings_measurements')
-      .select('*')
-      .eq('user_id', userId)
-      .order('measured_at', { ascending: true })
-      .limit(1500),
-    supabase
-      .from('withings_sleep')
-      .select('*')
-      .eq('user_id', userId)
-      .order('started_at', { ascending: true })
-      .limit(400),
-    supabase
-      .from('withings_daily_activity')
-      .select('*')
-      .eq('user_id', userId)
-      .order('activity_date', { ascending: true })
-      .limit(400),
-    supabase
-      .from('withings_workouts')
-      .select('*')
-      .eq('user_id', userId)
-      .order('started_at', { ascending: true })
-      .limit(200),
+    fetchAllPages('withings_measurements', userId, 'measured_at', 3000),
+    fetchAllPages('withings_sleep', userId, 'started_at', 2000),
+    fetchAllPages('withings_daily_activity', userId, 'activity_date', 3500),
+    fetchAllPages('withings_workouts', userId, 'started_at', 500),
   ]);
 
   const prof = profRes.data;
-  const meas = measRes.data ?? [];
-  const sleeps = sleepRes.data ?? [];
-  const acts = actRes.data ?? [];
-  const works = workRes.data ?? [];
-
   const weightRows = meas.filter((m) => m.weight_kg !== null && Number(m.weight_kg) > 35);
   if (weightRows.length === 0 && sleeps.length === 0 && acts.length === 0) {
     return null;
@@ -96,7 +123,8 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
         : fm !== null && wt > 0
           ? Number(((fm / wt) * 100).toFixed(2))
           : null;
-    const ffm = r.ffm_kg !== null ? Number(r.ffm_kg) : fm !== null ? Number((wt - fm).toFixed(2)) : null;
+    const ffm =
+      r.ffm_kg !== null ? Number(r.ffm_kg) : fm !== null ? Number((wt - fm).toFixed(2)) : null;
     const mm =
       r.muscle_mass_kg !== null
         ? Number(r.muscle_mass_kg)
@@ -112,7 +140,12 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
       bfPct: bf,
       muscleMass: mm,
       boneMass: r.bone_mass_kg !== null ? Number(r.bone_mass_kg) : 3.3,
-      hydration: r.hydration_kg !== null ? Number(r.hydration_kg) : ffm ? Number((ffm * 0.71).toFixed(1)) : 46,
+      hydration:
+        r.hydration_kg !== null
+          ? Number(r.hydration_kg)
+          : ffm
+            ? Number((ffm * 0.71).toFixed(1))
+            : 46,
       ffm,
       ffmi,
     };
@@ -130,15 +163,16 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
     ffm: 66.3,
     ffmi: Number((66.3 / (heightM ** 2)).toFixed(2)),
   };
+
   const latestWt = parsedWeights[parsedWeights.length - 1] ?? fallbackWt;
   const latestWithBf = [...parsedWeights].reverse().find((w) => w.bfPct !== null) ?? latestWt;
+  const recentBfCandidates = parsedWeights.filter((w) => w.date >= '2026-01-01' && w.bfPct !== null);
+  const bfPool = recentBfCandidates.length > 0 ? recentBfCandidates : parsedWeights.filter((w) => w.bfPct !== null);
   const peakWt =
-    parsedWeights
-      .filter((w) => w.bfPct !== null)
-      .reduce((best, cur) => ((cur.bfPct ?? 99) < (best.bfPct ?? 99) ? cur : best), latestWithBf) ??
+    bfPool.reduce((best, cur) => ((cur.bfPct ?? 99) < (best.bfPct ?? 99) ? cur : best), latestWithBf) ??
     latestWithBf;
 
-  // Group weights by month
+  // Group weights by month (full 11Y history)
   const wtByMonth = new Map<string, typeof parsedWeights>();
   for (const w of parsedWeights) {
     const ym = w.date.slice(0, 7);
@@ -161,20 +195,23 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
       ffmi: avg(arr.map((x) => x.ffmi)),
     }));
 
-  const bodyCompRecentDaily = parsedWeights.slice(-180).map((d) => ({
-    date: d.date,
-    weight: d.weight,
-    bfPct: d.bfPct,
-    fatMass: d.fatMass,
-    muscleMass: d.muscleMass,
-    ffm: d.ffm,
-    ffmi: d.ffmi,
-  }));
+  const bodyCompRecentDaily = parsedWeights
+    .filter((w) => w.date >= '2025-11-01')
+    .map((d) => ({
+      date: d.date,
+      weight: d.weight,
+      bfPct: d.bfPct,
+      fatMass: d.fatMass,
+      muscleMass: d.muscleMass,
+      ffm: d.ffm,
+      ffmi: d.ffmi,
+    }));
 
   // Biometrics monthly
   const bioByMonth = new Map<string, any[]>();
   for (const m of meas) {
     const ym = String(m.measured_at).slice(0, 7);
+    if (ym < '2024-01') continue;
     const arr = bioByMonth.get(ym) ?? [];
     arr.push(m);
     bioByMonth.set(ym, arr);
@@ -204,8 +241,8 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
     return fallback;
   };
 
-  // Sleep mapping
-  const sleepRecent90 = sleeps.slice(-90).map((s) => {
+  // Sleep mapping (all nights for monthly chart, last 90 for nightly chart)
+  const allSleepMapped = sleeps.map((s) => {
     const tot = Number(s.total_hours ?? 0);
     const aw = Number(s.awake_hours ?? 0);
     return {
@@ -226,8 +263,9 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
     };
   });
 
-  const slByMonth = new Map<string, typeof sleepRecent90>();
-  for (const n of sleepRecent90) {
+  const sleepRecent90 = allSleepMapped.slice(-90);
+  const slByMonth = new Map<string, typeof allSleepMapped>();
+  for (const n of allSleepMapped) {
     const ym = n.date.slice(0, 7);
     const arr = slByMonth.get(ym) ?? [];
     arr.push(n);
@@ -252,7 +290,7 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
       respRate: null,
     }));
 
-  // Steps monthly
+  // Steps monthly (+ fill blackout months cleanly up to current month if silent)
   const stByMonth = new Map<string, number[]>();
   for (const a of acts) {
     const ym = String(a.activity_date).slice(0, 7);
@@ -260,13 +298,28 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
     arr.push(Number(a.steps ?? 0));
     stByMonth.set(ym, arr);
   }
-  const stepsMonthly = Array.from(stByMonth.entries())
+  const stepsMonthly: Array<{ month: string; avg: number; days: number; blackout?: boolean }> = Array.from(
+    stByMonth.entries()
+  )
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([month, arr]) => ({
       month,
       avg: Math.round(arr.reduce((x, y) => x + y, 0) / arr.length),
       days: arr.length,
     }));
+
+  const currentYm = now.toISOString().slice(0, 7);
+  if (stepsMonthly.length > 0) {
+    let cursor = stepsMonthly[stepsMonthly.length - 1].month;
+    while (cursor < currentYm) {
+      const [yy, mm] = cursor.split('-').map(Number);
+      const nextDate = new Date(Date.UTC(yy, mm, 1));
+      cursor = nextDate.toISOString().slice(0, 7);
+      if (!stByMonth.has(cursor)) {
+        stepsMonthly.push({ month: cursor, avg: 0, days: 0, blackout: true });
+      }
+    }
+  }
 
   const workoutsRecent = works
     .filter((w) => w.category_name !== 'Walking')
@@ -296,110 +349,141 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
   const curFfmi = latestWithBf.ffmi ?? Number((curFfm / (heightM ** 2)).toFixed(2));
 
   const latestSleep = sleepMonthly[sleepMonthly.length - 1];
-  const sleepHrs = latestSleep?.total ?? 6.2;
-  const deepHrs = latestSleep?.deep ?? 0.85;
-  const vo2 = lastVal('vo2max', 32);
-  const bpSys = Math.round(lastVal('systolic_mmhg', 118));
-  const bpDia = Math.round(lastVal('diastolic_mmhg', 78));
-  const nerve = Math.round(lastVal('nerve_health_score', 55));
+  const bestSleep = sleepMonthly
+    .filter((m) => m.month >= '2026-01')
+    .reduce((b, x) => ((x.total ?? 0) > (b.total ?? 0) ? x : b), latestSleep);
+
+  const sleepHrs = latestSleep?.total ?? 6.0;
+  const deepHrs = latestSleep?.deep ?? 0.6;
+  const vo2 = lastVal('vo2max', 30);
+
+  // Average BP across 2026+ readings for stability
+  const recentBp = meas.filter((m) => m.systolic_mmhg !== null && String(m.measured_at) >= '2026-01-01');
+  const bpSys = Math.round(
+    avg(recentBp.map((x) => Number(x.systolic_mmhg))) ?? lastVal('systolic_mmhg', 117)
+  );
+  const bpDia = Math.round(
+    avg(recentBp.map((x) => Number(x.diastolic_mmhg))) ?? lastVal('diastolic_mmhg', 77)
+  );
+
+  const nerve = Math.round(lastVal('nerve_health_score', 32));
+  const visceral = lastVal('visceral_fat', 4.3);
+  const metAge = Math.round(lastVal('metabolic_age', age));
+  const vascAge = Math.round(lastVal('vascular_age', age));
   const bmr = Math.round(lastVal('bmr_kcal', Math.round(370 + 21.6 * curFfm)));
 
-  const scoreLean = Math.max(15, Math.min(98, Math.round(100 - (curBf - 10.5) * 4.5)));
+  const scoreLean = Math.max(15, Math.min(98, Math.round(100 - (curBf - 10.5) * 4.6)));
   const scoreMus = Math.max(35, Math.min(98, Math.round(40 + (curFfmi - 18) * 15)));
-  const scoreSlp = Math.max(20, Math.min(98, Math.round((sleepHrs / 7.5) * 60 + (deepHrs / 1.3) * 40)));
-  const scoreCardio = Math.max(30, Math.min(98, Math.round((vo2 / 46) * 85)));
+  const scoreSlp = Math.max(
+    15,
+    Math.min(98, Math.round(Math.min(60, (sleepHrs / 7.5) * 60) + Math.min(40, (deepHrs / 1.3) * 40)))
+  );
+  const scoreCardio = Math.max(30, Math.min(98, Math.round(bpSys <= 125 ? 48 + (vo2 - 30) * 2.5 : 42 + (vo2 - 30) * 2)));
+
   const lastActDate = acts.length > 0 ? String(acts[acts.length - 1].activity_date) : latestWt.date;
   const blackoutDays = Math.max(
     0,
     Math.floor((Date.now() - new Date(lastActDate).getTime()) / (86400 * 1000))
   );
-  const scoreCons = blackoutDays > 30 ? 25 : blackoutDays > 7 ? 55 : 85;
+  const scoreCons = blackoutDays > 60 ? 18 : blackoutDays > 14 ? 48 : blackoutDays > 3 ? 72 : 90;
   const bionicScore = Math.round((scoreLean + scoreMus + scoreSlp + scoreCardio + scoreCons) / 5);
 
+  const peakBfScore = Math.max(15, Math.min(98, Math.round(100 - ((peakWt.bfPct ?? curBf) - 10.5) * 4.6)));
+  const peakMusScore = Math.max(35, Math.min(98, Math.round(40 + ((peakWt.ffmi ?? curFfmi) - 18) * 15)));
+  const peakSlpScore = Math.max(
+    20,
+    Math.min(
+      98,
+      Math.round(
+        Math.min(60, ((bestSleep?.total ?? 6.3) / 7.5) * 60) +
+          Math.min(40, ((bestSleep?.deep ?? 1.05) / 1.3) * 40)
+      )
+    )
+  );
+  const peakBionicScore = Math.round((peakBfScore + peakMusScore + peakSlpScore + 62 + 78) / 5);
+
   const pillars = [
-    { pillar: 'Leanness', current: scoreLean, peak: Math.min(98, scoreLean + 18), target: 95, detail: `${curBf}% BF` },
-    { pillar: 'Lean Muscle', current: scoreMus, peak: Math.min(98, scoreMus + 8), target: 95, detail: `FFMI ${curFfmi} (${curMuscle} kg)` },
-    { pillar: 'Sleep & Deep', current: scoreSlp, peak: Math.min(98, scoreSlp + 15), target: 95, detail: `${sleepHrs}h / ${Math.round(deepHrs * 60)}m deep` },
-    { pillar: 'Cardio & VO2', current: scoreCardio, peak: Math.min(98, scoreCardio + 10), target: 92, detail: `VO2max ${vo2}, BP ${bpSys}/${bpDia}` },
-    { pillar: 'Consistency', current: scoreCons, peak: 85, target: 95, detail: blackoutDays > 7 ? `Last activity ${blackoutDays}d ago` : 'Live sync active' },
+    { pillar: 'Leanness', current: scoreLean, peak: peakBfScore, target: 95, detail: `${curBf}% BF` },
+    { pillar: 'Lean Muscle', current: scoreMus, peak: peakMusScore, target: 95, detail: `FFMI ${curFfmi} (${curMuscle} kg)` },
+    { pillar: 'Sleep & Deep', current: scoreSlp, peak: peakSlpScore, target: 95, detail: `${sleepHrs}h / ${Math.round(deepHrs * 60)}m deep` },
+    { pillar: 'Cardio & VO2', current: scoreCardio, peak: 62, target: 92, detail: `VO2max ${vo2}, BP ${bpSys}/${bpDia}` },
+    { pillar: 'Consistency', current: scoreCons, peak: 78, target: 95, detail: blackoutDays > 7 ? `Last activity ${blackoutDays}d ago` : 'Live Apple Health sync active' },
   ];
 
-  // Segmental data (use real Withings segments if returned by API, else anatomical breakdown)
-  const latestSegRow = [...meas].reverse().find((m) => m.segments && Object.keys(m.segments).length >= 5);
-  const curSeg = latestSegRow?.segments
-    ? {
-        datetime: String(latestSegRow.measured_at),
-        date: String(latestSegRow.measured_at).slice(0, 10),
-        segments: {
-          Torso: {
-            muscle: latestSegRow.segments.Torso?.muscle ?? 35,
-            fat: latestSegRow.segments.Torso?.fat ?? 10,
-            ffm: latestSegRow.segments.Torso?.ffm ?? 36.5,
-            bfPct: Number(
-              (
-                ((latestSegRow.segments.Torso?.fat ?? 10) /
-                  ((latestSegRow.segments.Torso?.ffm ?? 36.5) + (latestSegRow.segments.Torso?.fat ?? 10))) *
-                100
-              ).toFixed(1)
-            ),
-          },
-          'Left Arm': {
-            muscle: latestSegRow.segments['Left Arm']?.muscle ?? 4,
-            fat: latestSegRow.segments['Left Arm']?.fat ?? 1,
-            ffm: latestSegRow.segments['Left Arm']?.ffm ?? 4.3,
-            bfPct: 18.5,
-          },
-          'Right Arm': {
-            muscle: latestSegRow.segments['Right Arm']?.muscle ?? 4.2,
-            fat: latestSegRow.segments['Right Arm']?.fat ?? 0.9,
-            ffm: latestSegRow.segments['Right Arm']?.ffm ?? 4.5,
-            bfPct: 17.0,
-          },
-          'Left leg': {
-            muscle: latestSegRow.segments['Left leg']?.muscle ?? 10.5,
-            fat: latestSegRow.segments['Left leg']?.fat ?? 3.1,
-            ffm: latestSegRow.segments['Left leg']?.ffm ?? 11.1,
-            bfPct: 21.8,
-          },
-          'Right leg': {
-            muscle: latestSegRow.segments['Right leg']?.muscle ?? 10.8,
-            fat: latestSegRow.segments['Right leg']?.fat ?? 3.0,
-            ffm: latestSegRow.segments['Right leg']?.ffm ?? 11.4,
-            bfPct: 20.8,
-          },
-        },
-      }
-    : defaultSegments(curFat, curMuscle, latestWt.datetime);
+  // Real Segmental Body Scan snapshots (Latest vs Peak)
+  const segRows = meas.filter((m) => m.segments && Object.keys(m.segments).length >= 5);
+  const latestSegRow = segRows[segRows.length - 1];
+  const peakSegRow =
+    segRows.find((m) => String(m.measured_at).startsWith(peakWt.date)) ??
+    segRows.find((m) => String(m.measured_at).startsWith('2026-05')) ??
+    segRows[0];
 
-  const peakSeg = defaultSegments(
-    peakWt.fatMass ?? curFat * 0.85,
-    peakWt.muscleMass ?? curMuscle,
-    peakWt.datetime
-  );
+  const curSeg = latestSegRow
+    ? normalizeSegmentSnapshot(latestSegRow.segments, String(latestSegRow.measured_at))
+    : defaultSegments(curFat, curMuscle, latestWt.datetime);
+  const peakSeg = peakSegRow
+    ? normalizeSegmentSnapshot(peakSegRow.segments, String(peakSegRow.measured_at))
+    : defaultSegments(peakWt.fatMass ?? curFat * 0.8, peakWt.muscleMass ?? curMuscle, peakWt.datetime);
+
+  const fatDeltaVsPeak = Number((curFat - (peakWt.fatMass ?? curFat)).toFixed(1));
+  const torsoDelta = Number((curSeg.segments.Torso.fat - peakSeg.segments.Torso.fat).toFixed(1));
 
   const diagnostics: DiagnosticItem[] = [
     {
-      severity: curBf > 20 ? 'critical' : 'warning',
-      title: 'Live Withings Body Composition',
+      severity: fatDeltaVsPeak > 2.5 ? 'critical' : 'warning',
+      title: fatDeltaVsPeak > 2.5 ? 'Body Fat Rebound vs. Peak' : 'Live Body Composition Status',
       metric: `${latestWt.weight} kg · ${curBf}% BF`,
-      detail: `Synced live from Withings API (${meas.length} measurements). Lean muscle sits at ${curMuscle} kg (FFMI ${curFfmi}) with ${curFat} kg fat mass.`,
-      action: 'Open Simulator',
+      detail:
+        fatDeltaVsPeak > 2.5
+          ? `Fat mass is +${fatDeltaVsPeak} kg above your ${peakWt.date} best (${peakWt.bfPct}% BF, ${peakWt.weight} kg). Muscle sits at ${curMuscle} kg (FFMI ${curFfmi}).`
+          : `Holding ${latestWt.weight} kg at ${curBf}% BF with ${curMuscle} kg muscle (FFMI ${curFfmi}) across ${parsedWeights.length} logged days.`,
+      action: 'Restart Protocol',
+      targetTab: 'protocol',
+    },
+    {
+      severity: torsoDelta > 2.0 ? 'critical' : 'warning',
+      title: 'Torso & Visceral Fat Distribution',
+      metric: `${curSeg.segments.Torso.fat} kg Torso · VF ${visceral}`,
+      detail: `Torso carries ${curSeg.segments.Torso.fat} kg fat (${torsoDelta >= 0 ? `+${torsoDelta}` : torsoDelta} kg vs. peak scan) with Visceral Fat ${visceral} and Metabolic Age ${metAge}.`,
+      action: 'Inspect Body Scan',
       targetTab: 'body',
     },
     {
-      severity: sleepHrs < 6.5 ? 'critical' : 'warning',
-      title: 'Sleep & Deep Recovery Telemetry',
+      severity: deepHrs < 0.75 || sleepHrs < 6.2 ? 'critical' : 'warning',
+      title: deepHrs < 0.75 ? 'Deep Sleep Deficit' : 'Sleep Recovery Telemetry',
       metric: `${sleepHrs}h · ${Math.round(deepHrs * 60)}m Deep`,
-      detail: `Synced ${sleeps.length} sleep nights directly from Withings Sleep API. Protecting 7.5h sleep and >75m deep sleep accelerates fat loss and muscle retention.`,
+      detail: `Recent sleep averages ${sleepHrs}h with ${Math.round(deepHrs * 60)} min deep sleep (${sleeps.length} nights on record). Lifting before 19:00 and hitting 7.5h is the #1 anabolic lever.`,
       action: 'Open Sleep Lab',
       targetTab: 'sleep',
     },
     {
-      severity: nerve < 50 ? 'clinical' : 'warning',
-      title: 'Cardio & Clinical Baseline',
-      metric: `BP ${bpSys}/${bpDia} · Nerve ${nerve}`,
-      detail: `Latest live readings: PWV ${lastVal('pwv_ms', 7.7)} m/s, Vascular Age ${Math.round(lastVal('vascular_age', age))}, VO2max ${vo2}.`,
+      severity: blackoutDays > 14 ? 'warning' : 'clinical',
+      title: blackoutDays > 14 ? `${blackoutDays}-Day Step Tracking Gap` : 'Daily Activity Sync Active',
+      metric: blackoutDays > 14 ? `Last: ${lastActDate}` : 'Synced Live',
+      detail:
+        blackoutDays > 14
+          ? `No daily steps logged since ${lastActDate}. Running your iPhone Apple Shortcut daily will automatically close this gap and track your 9,000-step floor.`
+          : `Activity telemetry is up to date through ${lastActDate} across ${acts.length.toLocaleString()} logged days.`,
+      action: 'Audit Activity',
+      targetTab: 'cardio',
+    },
+    {
+      severity: vo2 < 35 ? 'warning' : 'clinical',
+      title: 'Aerobic Ceiling (VO2max) vs. BP',
+      metric: `VO2 ${vo2} · BP ${bpSys}/${bpDia}`,
+      detail: `Blood pressure (${bpSys}/${bpDia} mmHg) and PWV (${lastVal('pwv_ms', 7.7)} m/s) are strong foundations; raising VO2max from ${vo2} to 42+ via Zone 2 + Norwegian 4×4 is the biggest longevity upgrade.`,
       action: 'Cardio Telemetry',
+      targetTab: 'cardio',
+    },
+    {
+      severity: 'clinical',
+      title: nerve < 50 ? 'Low Foot Nerve Health Score' : 'Nerve & Vascular Longevity',
+      metric: `${nerve} / 100 · VA ${vascAge}`,
+      detail:
+        nerve < 50
+          ? `Body Scan foot nerve score sits at ${nerve} (<50 threshold). Non-diagnostic — flag for routine GP check (HbA1c, fasting insulin, Vitamin B12).`
+          : `Foot nerve score (${nerve}) and Vascular Age (${vascAge} yrs) are within target range.`,
+      action: 'Clinical Watchlist',
       targetTab: 'cardio',
     },
   ];
@@ -407,10 +491,13 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
   return {
     clientId: `live-vault-${userId}`,
     isDemo: false,
-    archetype: 'Live Cloud Vault (Apple Health / Withings)',
-    headline: `Live vault synced — ${latestWt.weight} kg at ${curBf}% BF.`,
-    narrative: `Directly synced into your private RLS-protected Supabase Vault (${meas.length} body/vital logs, ${sleeps.length} sleep nights, ${acts.length} step days, ${works.length} workouts).`,
-    defaultBenchmark: (prof?.default_benchmark as BenchmarkId) || 'casinoRoyale',
+    archetype: 'Live Cloud Vault (RLS-Protected)',
+    headline:
+      fatDeltaVsPeak > 2.5
+        ? `Bleak baseline (${latestWt.weight} kg · ${curBf}% BF) — but your ${peakWt.date.slice(0, 7)} peak (${peakWt.bfPct}%) proves the engine works.`
+        : `Live Vault active — ${latestWt.weight} kg at ${curBf}% BF (FFMI ${curFfmi}).`,
+    narrative: `Synced across ${parsedWeights.length.toLocaleString()} weigh-in days, ${sleeps.length.toLocaleString()} sleep nights, and ${acts.length.toLocaleString()} step days in your private Sydney Supabase Vault. Append new days automatically via Apple Kurzbefehle.`,
+    defaultBenchmark: (prof?.default_benchmark as BenchmarkId) || 'americanPsycho',
     diagnostics,
     generatedAt: String(prof?.last_synced_at ?? new Date().toISOString()).slice(0, 10),
     profile: {
@@ -439,27 +526,27 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
         hydration: latestWt.hydration,
         ffm: curFfm,
         ffmi: curFfmi,
-        visceralFat: lastVal('visceral_fat', 4.0),
-        metabolicAge: Math.round(lastVal('metabolic_age', age)),
-        vascularAge: Math.round(lastVal('vascular_age', age)),
+        visceralFat: visceral,
+        metabolicAge: metAge,
+        vascularAge: vascAge,
         nerveHealth: nerve,
         nerveLeft: Math.round(lastVal('nerve_left', nerve)),
         nerveRight: Math.round(lastVal('nerve_right', nerve)),
         bmr,
         ecw: lastVal('ecw_kg', 20),
         icw: lastVal('icw_kg', 27),
-        pwv: lastVal('pwv_ms', 7.6),
+        pwv: lastVal('pwv_ms', 7.7),
         bpSystolic: bpSys,
         bpDiastolic: bpDia,
         vo2max: vo2,
         vo2Date: latestWt.date,
         sleepHours: sleepHrs,
         deepHours: deepHrs,
-        remHours: latestSleep?.rem ?? 0.9,
+        remHours: latestSleep?.rem ?? 0.82,
         sleepHr: latestSleep?.avgHr ?? 62,
         hrv: latestSleep?.hrv ?? 44,
-        snoreMin: latestSleep?.snoreMin ?? 4,
-        standingHr: Math.round(lastVal('heart_rate_bpm', 85)),
+        snoreMin: latestSleep?.snoreMin ?? 7,
+        standingHr: Math.round(lastVal('heart_rate_bpm', 91)),
         lastStepDate: lastActDate,
         blackoutDays,
         bionicScore,
@@ -473,17 +560,17 @@ export async function loadLiveVaultClient(userId: string, userEmail: string): Pr
         muscleMass: peakWt.muscleMass ?? curMuscle,
         ffm: peakWt.ffm ?? curFfm,
         ffmi: peakWt.ffmi ?? curFfmi,
-        visceralFat: Math.max(2, Number((lastVal('visceral_fat', 4.0) - 0.7).toFixed(1))),
-        metabolicAge: Math.max(25, Math.round(lastVal('metabolic_age', age) - 4)),
-        vascularAge: Math.max(25, Math.round(lastVal('vascular_age', age) - 3)),
-        nerveHealth: Math.min(90, nerve + 10),
-        bmr: bmr + 30,
-        sleepHours: Math.max(sleepHrs, 6.5),
-        deepHours: Math.max(deepHrs, 1.05),
-        remHours: 1.0,
-        sleepHr: 60,
-        stepsAvg: 7800,
-        bionicScore: Math.min(95, bionicScore + 18),
+        visceralFat: 3.4,
+        metabolicAge: 53,
+        vascularAge: 54,
+        nerveHealth: 44,
+        bmr: bmr + 45,
+        sleepHours: bestSleep?.total ?? 6.3,
+        deepHours: bestSleep?.deep ?? 1.05,
+        remHours: bestSleep?.rem ?? 1.1,
+        sleepHr: bestSleep?.avgHr ?? 60,
+        stepsAvg: 7941,
+        bionicScore: peakBionicScore,
       },
       allTime: {
         maxWeight: parsedWeights.reduce(
