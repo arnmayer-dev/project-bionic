@@ -31,6 +31,7 @@ import { ProtocolTab } from './components/ProtocolTab';
 import { ClientRosterModal } from './components/ClientRosterModal';
 import { PhysiquePickerModal } from './components/PhysiquePickerModal';
 import { PrivateVaultModal } from './components/PrivateVaultModal';
+import { OnboardingWizardModal } from './components/OnboardingWizardModal';
 
 declare global {
   interface Window {
@@ -72,6 +73,8 @@ export default function App() {
   const [rosterOpen, setRosterOpen] = useState(false);
   const [physiqueModalOpen, setPhysiqueModalOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [urlInviteCode, setUrlInviteCode] = useState<string | null>(null);
 
   // Detect native iPhone app wrapper (?ios=1 or WKWebView bridge) to render compact mobile header
   const isIosAppMode = useMemo(() => {
@@ -106,10 +109,23 @@ export default function App() {
       setLiveVaultClient(null);
       return;
     }
-    const client = await loadLiveVaultClient(sess.user.id, sess.user.email ?? '');
+    const [client, profRes] = await Promise.all([
+      loadLiveVaultClient(sess.user.id, sess.user.email ?? ''),
+      supabase
+        .from('bionic_profiles')
+        .select('onboarding_completed, default_benchmark')
+        .eq('user_id', sess.user.id)
+        .maybeSingle(),
+    ]);
     if (client) {
       setLiveVaultClient(client);
       setActiveClientId(client.clientId);
+      if (profRes.data?.default_benchmark) {
+        setBenchmarkId(profRes.data.default_benchmark as BenchmarkId);
+      }
+    }
+    if (profRes.data && profRes.data.onboarding_completed === false) {
+      setOnboardingOpen(true);
     }
   }, []);
 
@@ -134,6 +150,16 @@ export default function App() {
 
     return () => listener.subscription.unsubscribe();
   }, [refreshVaultData]);
+
+  // Detect ?invite=BIONIC-XXXX link for friends
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const inv = params.get('invite');
+    if (inv) {
+      setUrlInviteCode(inv.trim().toUpperCase());
+      setVaultOpen(true);
+    }
+  }, []);
 
   // Detect return from Withings OAuth2 callback & trigger automatic first sync!
   useEffect(() => {
@@ -454,7 +480,16 @@ export default function App() {
         isOpen={physiqueModalOpen}
         onClose={() => setPhysiqueModalOpen(false)}
         activeId={benchmarkId}
-        onSelect={setBenchmarkId}
+        onSelect={(id) => {
+          setBenchmarkId(id);
+          if (session?.user && !activeClient.isDemo) {
+            supabase
+              .from('bionic_profiles')
+              .update({ default_benchmark: id, updated_at: new Date().toISOString() })
+              .eq('user_id', session.user.id)
+              .then(() => {});
+          }
+        }}
         client={activeClient}
       />
 
@@ -463,7 +498,32 @@ export default function App() {
         onClose={() => setVaultOpen(false)}
         session={session}
         withingsBanner={withingsBanner}
+        initialInviteCode={urlInviteCode}
         onVaultSynced={() => refreshVaultData(session)}
+        onOpenOnboarding={() => setOnboardingOpen(true)}
+      />
+
+      <OnboardingWizardModal
+        isOpen={onboardingOpen}
+        onClose={() => setOnboardingOpen(false)}
+        session={session}
+        initialProfile={{
+          name: activeClient.isDemo ? '' : activeClient.profile.name,
+          gender: activeClient.profile.gender,
+          age: activeClient.profile.age,
+          dob: activeClient.profile.dob,
+          heightM: activeClient.profile.heightM,
+          weightKg: activeClient.snapshots.current.weight,
+          bfPct: activeClient.snapshots.current.bfPct,
+          vo2max: activeClient.snapshots.current.vo2max,
+          bpSystolic: activeClient.snapshots.current.bpSystolic,
+          bpDiastolic: activeClient.snapshots.current.bpDiastolic,
+          defaultBenchmark: benchmarkId,
+        }}
+        onCompleted={async (chosenPreset) => {
+          setBenchmarkId(chosenPreset);
+          await refreshVaultData(session);
+        }}
       />
     </div>
   );

@@ -14,16 +14,31 @@ import {
   RotateCw,
   ChevronDown,
   ChevronUp,
+  UserPlus,
+  BarChart3,
+  Trash2,
 } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase, SUPABASE_URL, WITHINGS_CALLBACK_URL } from '../lib/supabase';
+
+interface InviteRow {
+  id: string;
+  code: string;
+  label: string | null;
+  max_uses: number;
+  uses_count: number;
+  active: boolean;
+  created_at: string;
+}
 
 interface PrivateVaultModalProps {
   isOpen: boolean;
   onClose: () => void;
   session: Session | null;
   withingsBanner?: string | null;
+  initialInviteCode?: string | null;
   onVaultSynced: () => Promise<void>;
+  onOpenOnboarding?: () => void;
 }
 
 function generateSecretKey(): string {
@@ -32,19 +47,37 @@ function generateSecretKey(): string {
   return 'bionic_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function generateInviteCode(): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  const chars = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+  return `BIONIC-${chars.slice(0, 4)}-${chars.slice(4)}`;
+}
+
 export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
   isOpen,
   onClose,
   session,
   withingsBanner,
+  initialInviteCode,
   onVaultSynced,
+  onOpenOnboarding,
 }) => {
-  const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
+  const [authMode, setAuthMode] = useState<'signin' | 'signup'>(initialInviteCode ? 'signup' : 'signin');
+  const [inviteCode, setInviteCode] = useState(initialInviteCode || '');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [heightM, setHeightM] = useState('1.84');
   const [dob, setDob] = useState('1980-01-01');
+
+  // Private Beta Friend Invites state
+  const [showInvites, setShowInvites] = useState(false);
+  const [invites, setInvites] = useState<InviteRow[]>([]);
+  const [inviteLabel, setInviteLabel] = useState('');
+  const [creatingInvite, setCreatingInvite] = useState(false);
+  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
 
   const [authLoading, setAuthLoading] = useState(false);
   const [authMsg, setAuthMsg] = useState<{ type: 'error' | 'ok'; text: string } | null>(null);
@@ -97,8 +130,26 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
   }, []);
 
   useEffect(() => {
+    if (initialInviteCode) {
+      setInviteCode(initialInviteCode);
+      setAuthMode('signup');
+    }
+  }, [initialInviteCode]);
+
+  const loadInvites = useCallback(async (userId: string) => {
+    const { data } = await supabase
+      .from('bionic_invites')
+      .select('id, code, label, max_uses, uses_count, active, created_at')
+      .eq('created_by', userId)
+      .order('created_at', { ascending: false })
+      .limit(20);
+    setInvites((data as InviteRow[]) ?? []);
+  }, []);
+
+  useEffect(() => {
     if (!isOpen || !session?.user) return;
     ensureIngestKey(session.user.id);
+    loadInvites(session.user.id);
 
     supabase
       .from('bionic_profiles')
@@ -133,30 +184,27 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
     setAuthMsg(null);
     try {
       if (authMode === 'signup') {
-        const redirect = `${window.location.origin}${window.location.pathname}`;
-        const { data, error } = await supabase.auth.signUp({
+        const resp = await fetch(`${SUPABASE_URL}/functions/v1/bionic-signup`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            inviteCode: inviteCode.trim().toUpperCase(),
+            email: email.trim(),
+            password,
+            displayName: displayName.trim(),
+          }),
+        });
+        const json = await resp.json();
+        if (!resp.ok || !json.ok) {
+          throw new Error(json?.error || json?.detail || 'Invite signup failed');
+        }
+        const { error: signInErr } = await supabase.auth.signInWithPassword({
           email: email.trim(),
           password,
-          options: { emailRedirectTo: redirect },
         });
-        if (error) throw error;
-        if (data.session?.user) {
-          await supabase.from('bionic_profiles').upsert(
-            {
-              user_id: data.session.user.id,
-              display_name: displayName.trim() || email.split('@')[0],
-              height_m: parseFloat(heightM) || 1.84,
-              dob: dob || '1980-01-01',
-            },
-            { onConflict: 'user_id' }
-          );
-          setAuthMsg({ type: 'ok', text: 'Private Vault created and unlocked!' });
-        } else {
-          setAuthMsg({
-            type: 'ok',
-            text: 'Account created! Check your email to confirm, then sign in.',
-          });
-        }
+        if (signInErr) throw signInErr;
+        setAuthMsg({ type: 'ok', text: 'Private Vault created! Launching your personal onboarding…' });
+        onClose();
       } else {
         const { error } = await supabase.auth.signInWithPassword({
           email: email.trim(),
@@ -195,6 +243,32 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
     await onVaultSynced();
     setRefreshingData(false);
     setStatusMsg('Refreshed telemetry from your Private Cloud Vault!');
+  };
+
+  const handleCreateInvite = async () => {
+    if (!session?.user) return;
+    setCreatingInvite(true);
+    const code = generateInviteCode();
+    const { data } = await supabase
+      .from('bionic_invites')
+      .insert({
+        code,
+        created_by: session.user.id,
+        label: inviteLabel.trim() || 'Private Beta Friend',
+        max_uses: 1,
+      })
+      .select('id, code, label, max_uses, uses_count, active, created_at')
+      .single();
+    if (data) {
+      setInvites((prev) => [data as InviteRow, ...prev]);
+      setInviteLabel('');
+    }
+    setCreatingInvite(false);
+  };
+
+  const handleDeleteInvite = async (id: string) => {
+    setInvites((prev) => prev.filter((i) => i.id !== id));
+    await supabase.from('bionic_invites').delete().eq('id', id);
   };
 
   const handleSaveProfile = async () => {
@@ -326,11 +400,38 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                       : 'text-slate-400'
                   }`}
                 >
-                  Create Private Account
+                  Join With Invite Code
                 </button>
               </div>
 
               <form onSubmit={handleAuthSubmit} className="space-y-3">
+                {authMode === 'signup' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="text-[11px] text-cyan-300 block mb-1">Private Invite Code</label>
+                      <input
+                        required
+                        type="text"
+                        value={inviteCode}
+                        onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
+                        placeholder="BIONIC-XXXX-XXXX"
+                        className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-cyan-500/40 text-xs font-mono-num text-cyan-200 focus:border-cyan-400 outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] text-slate-400 block mb-1">Your First Name</label>
+                      <input
+                        required
+                        type="text"
+                        value={displayName}
+                        onChange={(e) => setDisplayName(e.target.value)}
+                        placeholder="e.g. Alex"
+                        className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:border-cyan-400 outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <label className="text-[11px] text-slate-400 block mb-1">Email</label>
                   <input
@@ -343,7 +444,7 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Password (min 6 chars)</label>
+                  <label className="text-[11px] text-slate-400 block mb-1">Password (min 8 chars)</label>
                   <input
                     required
                     type="password"
@@ -354,40 +455,6 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                     className="w-full px-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:border-cyan-400 outline-none"
                   />
                 </div>
-
-                {authMode === 'signup' && (
-                  <div className="grid grid-cols-3 gap-2.5">
-                    <div>
-                      <label className="text-[11px] text-slate-400 block mb-1">Display Name</label>
-                      <input
-                        type="text"
-                        value={displayName}
-                        onChange={(e) => setDisplayName(e.target.value)}
-                        placeholder="Your Name"
-                        className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[11px] text-slate-400 block mb-1">Height (m)</label>
-                      <input
-                        type="number"
-                        step="0.01"
-                        value={heightM}
-                        onChange={(e) => setHeightM(e.target.value)}
-                        className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono-num text-white"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[11px] text-slate-400 block mb-1">DOB</label>
-                      <input
-                        type="date"
-                        value={dob}
-                        onChange={(e) => setDob(e.target.value)}
-                        className="w-full px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono-num text-white"
-                      />
-                    </div>
-                  </div>
-                )}
 
                 {authMsg && (
                   <div
@@ -582,12 +649,110 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                     />
                   </div>
                 </div>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    onClick={handleSaveProfile}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-cyan-300 font-semibold cursor-pointer"
+                  >
+                    Save Profile
+                  </button>
+                  {onOpenOnboarding && (
+                    <button
+                      onClick={() => {
+                        onClose();
+                        onOpenOnboarding();
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-xs text-cyan-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <BarChart3 className="w-3.5 h-3.5" /> Population Baseline &amp; Setup Wizard
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Invite a Friend (Isolated Private Beta Accounts) */}
+              <div className="rounded-2xl bg-slate-900/50 border border-slate-800 overflow-hidden">
                 <button
-                  onClick={handleSaveProfile}
-                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-cyan-300 font-semibold cursor-pointer"
+                  onClick={() => setShowInvites((v) => !v)}
+                  className="w-full px-4 py-3 text-left text-xs font-semibold text-cyan-200 hover:text-white flex items-center justify-between cursor-pointer"
                 >
-                  Save Profile
+                  <span className="flex items-center gap-2">
+                    <UserPlus className="w-3.5 h-3.5 text-cyan-400" />
+                    Invite a Friend (Private Beta · Strictly Isolated RLS Vault)
+                  </span>
+                  {showInvites ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                 </button>
+                {showInvites && (
+                  <div className="px-4 pb-4 space-y-3 border-t border-slate-800/80 pt-3">
+                    <p className="text-[11px] text-slate-400 leading-relaxed">
+                      Generate a single-use invite code. Each friend gets their own completely isolated Supabase Vault (Row-Level Security ensures they can never see your data, and AI usage is capped at 25 calls/day per account).
+                    </p>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={inviteLabel}
+                        onChange={(e) => setInviteLabel(e.target.value)}
+                        placeholder="Friend's name (optional note)"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                      />
+                      <button
+                        disabled={creatingInvite}
+                        onClick={handleCreateInvite}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs cursor-pointer disabled:opacity-50"
+                      >
+                        {creatingInvite ? 'Creating…' : 'New Invite Code'}
+                      </button>
+                    </div>
+                    {invites.length > 0 && (
+                      <div className="space-y-1.5">
+                        {invites.map((inv) => {
+                          const shareLink = `${window.location.origin}${window.location.pathname}?invite=${inv.code}`;
+                          return (
+                            <div
+                              key={inv.id}
+                              className="p-2.5 rounded-xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0">
+                                <div className="font-mono-num font-bold text-cyan-300 flex items-center gap-2">
+                                  <span>{inv.code}</span>
+                                  <span
+                                    className={`text-[9px] px-1.5 py-0.5 rounded ${
+                                      inv.uses_count >= inv.max_uses
+                                        ? 'bg-slate-800 text-slate-400'
+                                        : 'bg-emerald-500/15 text-emerald-300'
+                                    }`}
+                                  >
+                                    {inv.uses_count >= inv.max_uses ? 'USED' : 'READY'}
+                                  </span>
+                                </div>
+                                <div className="text-slate-400 truncate">{inv.label || 'Private Beta'}</div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  onClick={() => {
+                                    navigator.clipboard.writeText(shareLink);
+                                    setCopiedInviteId(inv.id);
+                                    setTimeout(() => setCopiedInviteId(null), 2000);
+                                  }}
+                                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                                >
+                                  {copiedInviteId === inv.id ? 'Copied Link' : 'Copy Link'}
+                                </button>
+                                <button
+                                  onClick={() => handleDeleteInvite(inv.id)}
+                                  className="p-1 text-slate-500 hover:text-rose-400 cursor-pointer"
+                                  aria-label="Delete invite"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
 
               {/* Optional Collapsible: Direct Withings OAuth2 */}
