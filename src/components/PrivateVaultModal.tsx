@@ -59,6 +59,7 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
     workouts?: number;
   } | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedKey, setCopiedKey] = useState(false);
   const [refreshingData, setRefreshingData] = useState(false);
   const [rotatingKey, setRotatingKey] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -124,9 +125,7 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
 
   if (!isOpen) return null;
 
-  const appleHealthWebhookUrl = ingestKey
-    ? `${SUPABASE_URL}/functions/v1/apple-health-ingest?key=${ingestKey}`
-    : '';
+  const appleHealthEndpoint = `${SUPABASE_URL}/functions/v1/apple-health-ingest`;
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -439,26 +438,50 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                 </button>
               </div>
 
-              {/* PRIMARY: IPHONE APPLE HEALTH AUTO-SYNC */}
+              {/* PRIMARY: BUILT-IN APPLE SHORTCUTS (KURZBEFEHLE) — €0, ZERO 3RD-PARTY APPS */}
               <div className="p-4 rounded-2xl bg-slate-950/85 border border-cyan-500/35 space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-display font-bold text-white flex items-center gap-2">
                     <Smartphone className="w-4 h-4 text-cyan-400" />
-                    iPhone Apple Health Live Auto-Sync
+                    Apple Kurzbefehle (Shortcuts) Auto-Sync
                   </h3>
                   <span className="text-[10px] font-mono-num px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                    {lastIngestedAt ? 'LIVE SYNCED' : 'READY TO CONNECT'}
+                    {lastIngestedAt ? 'LIVE SYNCED' : '€0 · NO 3RD-PARTY APP'}
                   </span>
                 </div>
 
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Automatically streams <strong className="text-slate-200">Withings Body Scan, Sleep Mat, Garmin, Apple Watch, Renpho &amp; Hilo</strong> from Apple Health via the iOS <strong className="text-cyan-300">Health Auto Export</strong> app — zero Withings API Terms required.
+                  Uses Apple&apos;s built-in <strong className="text-cyan-300">Kurzbefehle</strong> app to send your Withings &amp; Apple Health metrics straight to your private Supabase Vault via an encrypted <code className="text-slate-200">x-bionic-key</code> header — zero paid apps, zero third-party access.
                 </p>
 
+                {/* Clean Endpoint URL */}
+                <div>
+                  <span className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                    1. Endpoint URL (POST)
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono-num text-cyan-300 truncate">
+                      {appleHealthEndpoint}
+                    </code>
+                    <button
+                      onClick={() => {
+                        navigator.clipboard.writeText(appleHealthEndpoint);
+                        setCopiedWebhook(true);
+                        setTimeout(() => setCopiedWebhook(false), 2000);
+                      }}
+                      className="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+                    >
+                      {copiedWebhook ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedWebhook ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Secret Header Key */}
                 <div>
                   <div className="flex items-center justify-between mb-1">
                     <span className="text-[10px] uppercase tracking-wider text-slate-400">
-                      Your Private REST API Webhook URL (Keep Secret)
+                      2. HTTP Header: <code className="text-cyan-300">x-bionic-key</code> (Keep Secret)
                     </span>
                     <button
                       disabled={rotatingKey}
@@ -470,31 +493,34 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                     </button>
                   </div>
                   <div className="flex items-center gap-2">
-                    <code className="flex-1 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono-num text-cyan-300 truncate">
-                      {appleHealthWebhookUrl || 'Generating private key...'}
+                    <code className="flex-1 px-2.5 py-2 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono-num text-emerald-300 truncate">
+                      {ingestKey || 'Generating private key...'}
                     </code>
                     <button
-                      disabled={!appleHealthWebhookUrl}
+                      disabled={!ingestKey}
                       onClick={() => {
-                        navigator.clipboard.writeText(appleHealthWebhookUrl);
-                        setCopiedWebhook(true);
-                        setTimeout(() => setCopiedWebhook(false), 2000);
+                        if (!ingestKey) return;
+                        navigator.clipboard.writeText(ingestKey);
+                        setCopiedKey(true);
+                        setTimeout(() => setCopiedKey(false), 2000);
                       }}
                       className="px-3 py-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs text-cyan-200 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
                     >
-                      {copiedWebhook ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
-                      {copiedWebhook ? 'Copied' : 'Copy URL'}
+                      {copiedKey ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedKey ? 'Copied' : 'Copy Key'}
                     </button>
                   </div>
                 </div>
 
-                {/* Setup checklist */}
-                <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-[11px] text-slate-300 space-y-1.5">
-                  <div className="font-semibold text-white">30-Second iPhone Setup (Health Auto Export app):</div>
-                  <div>1. Open <strong>Health Auto Export</strong> → <strong>Automations</strong> → <strong>+ REST API</strong>.</div>
-                  <div>2. Paste your private <strong>URL</strong> above (Format: <strong>JSON v2</strong>, Summarize Data: <strong>ON</strong>).</div>
-                  <div>3. Enable metrics: <strong>Weight, Body Fat %, Lean Body Mass, Sleep Analysis, Steps, Resting HR, HRV, Blood Pressure, VO2 Max, Waist</strong> + Workouts.</div>
-                  <div>4. Tap <strong>Sync / Manual Export</strong> once (last 30–90 days), then click <strong>Refresh Dashboard</strong> below!</div>
+                {/* German Kurzbefehle Recipe */}
+                <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-[11px] text-slate-300 space-y-1.5 leading-relaxed">
+                  <div className="font-semibold text-white">2-Minuten Kurzbefehl auf dem iPhone (DE):</div>
+                  <div>1. Öffne <strong>Kurzbefehle</strong> → <strong>+</strong> (Neuer Kurzbefehl: „Bionic Sync“).</div>
+                  <div>2. Füge <strong>Gesundheitsbeispiele suchen</strong> hinzu für: <strong>Gewicht</strong> (Limit 1, Neuestes zuerst), <strong>Körperfettanteil</strong> (Limit 1), <strong>Magermasse</strong> (Limit 1), <strong>Schritte</strong> (Heute), <strong>Schlaf</strong> (Letzter Tag).</div>
+                  <div>3. Füge <strong>Inhalte von URL abrufen</strong> hinzu → Endpoint URL oben → Methode: <strong>POST</strong>.</div>
+                  <div>4. <strong>Header</strong>: Schlüssel <code className="text-cyan-300">x-bionic-key</code> → Wert = dein Key oben.</div>
+                  <div>5. <strong>Anfragetext: JSON</strong> → Felder: <code className="text-emerald-300">weight_kg</code>, <code className="text-emerald-300">body_fat_pct</code>, <code className="text-emerald-300">lean_mass_kg</code>, <code className="text-emerald-300">sleep_hours</code>, <code className="text-emerald-300">steps</code> (deutsche Kommas wie 89,4 werden automatisch erkannt!).</div>
+                  <div>6. Unter <strong>Automation → + → Tageszeit (08:30) → Sofort ausführen</strong> aktivieren. Fertig!</div>
                 </div>
 
                 {lastIngestedAt && (
