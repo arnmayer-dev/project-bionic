@@ -407,8 +407,10 @@ export default function App() {
           <OverviewTab
             client={activeClient}
             benchmark={activeBenchmark}
+            session={session}
             onNavigate={(t) => setActiveTab(t as TabId)}
             onOpenPhysiquePicker={() => setPhysiqueModalOpen(true)}
+            onOpenVault={() => setVaultOpen(true)}
             latestOverride={latestOverride}
           />
         )}

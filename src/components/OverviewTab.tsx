@@ -31,20 +31,26 @@ import {
 } from 'lucide-react';
 import { ClientDataset, Benchmark } from '../types/bionic';
 import { runPhysiologyEngine } from '../lib/physiologyEngine';
+import { BionicCoachCard } from './BionicCoachCard';
+import type { Session } from '@supabase/supabase-js';
 
 interface OverviewTabProps {
   client: ClientDataset;
   benchmark: Benchmark;
+  session: Session | null;
   onNavigate: (tab: string) => void;
   onOpenPhysiquePicker: () => void;
+  onOpenVault: () => void;
   latestOverride?: { weight: number; bfPct: number; muscleMass: number; date: string } | null;
 }
 
 export const OverviewTab: React.FC<OverviewTabProps> = ({
   client,
   benchmark,
+  session,
   onNavigate,
   onOpenPhysiquePicker,
+  onOpenVault,
   latestOverride,
 }) => {
   const [range, setRange] = useState<'1Y' | '2Y' | 'ALL'>('1Y');
@@ -234,6 +240,15 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           </div>
         )}
       </div>
+
+      {/* AI BIONIC COACH (LAYER 2 — GEMINI ON ANONYMIZED TELEMETRY) */}
+      <BionicCoachCard
+        session={session}
+        isLiveVault={!client.isDemo}
+        benchmark={benchmark}
+        coachSummary={physiology.coachSummary}
+        onOpenVault={onOpenVault}
+      />
 
       {/* HERO: BIONIC STATUS & PHYSIQUE GAP */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
