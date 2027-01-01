@@ -23,6 +23,7 @@ import {
   X,
   Star,
   ScanBarcode,
+  Calendar,
 } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase, SUPABASE_URL } from '../lib/supabase';
@@ -140,6 +141,18 @@ interface BarcodeProduct {
   };
 }
 
+interface CalendarPreview {
+  connected: boolean;
+  timezone: string;
+  todayDate: string;
+  tomorrowDate: string;
+  todayBusyBlocks: Array<{ start: string; end: string; label: string; category: string }>;
+  openWorkoutSlots: Array<{ start: string; end: string; minutes: number }>;
+  eveningDiningAlert: string | null;
+  tomorrowFirstEvent: { start: string; label: string } | null;
+  recommendedBedtimeFromCalendar: string | null;
+}
+
 interface FoodEstimate {
   title: string;
   items: Array<{ name: string; portion: string; calories: number; protein_g: number }>;
@@ -193,12 +206,22 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
   onOpenVault,
   onNutritionChanged,
 }) => {
-  const [subTab, setSubTab] = useState<'today' | 'shop' | 'prefs'>('today');
+  const [subTab, setSubTab] = useState<'today' | 'shop' | 'calendar' | 'prefs'>('today');
   const [plan, setPlan] = useState<DailyPlanRow | null>(null);
   const [logs, setLogs] = useState<NutritionLogRow[]>([]);
   const [staples, setStaples] = useState<StapleItem[]>([]);
   const [prefs, setPrefs] = useState<CoachPreferences>(DEFAULT_PREFS);
   const [shoppingDays, setShoppingDays] = useState<3 | 7>(3);
+
+  // Google / Apple / Outlook Calendar ICS Autopilot state
+  const [calIcsUrl, setCalIcsUrl] = useState('');
+  const [calTimezone, setCalTimezone] = useState(
+    Intl.DateTimeFormat().resolvedOptions().timeZone || 'Australia/Sydney'
+  );
+  const [calShareTitles, setCalShareTitles] = useState(false);
+  const [calConnected, setCalConnected] = useState(false);
+  const [calPreview, setCalPreview] = useState<CalendarPreview | null>(null);
+  const [calSaving, setCalSaving] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [generating, setGenerating] = useState(false);
@@ -242,7 +265,7 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
     }
     setLoading(true);
     try {
-      const [profRes, planRes, logsRes, staplesRes] = await Promise.all([
+      const [profRes, planRes, logsRes, staplesRes, calRes] = await Promise.all([
         supabase
           .from('bionic_profiles')
           .select('coach_preferences')
@@ -269,7 +292,21 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
           .eq('is_staple', true)
           .order('logged_at', { ascending: false })
           .limit(30),
+        supabase
+          .from('bionic_calendar_links')
+          .select('ics_url, timezone, share_event_titles')
+          .eq('user_id', session.user.id)
+          .maybeSingle(),
       ]);
+
+      if (calRes.data?.ics_url) {
+        setCalIcsUrl(String(calRes.data.ics_url));
+        setCalTimezone(String(calRes.data.timezone || 'Australia/Sydney'));
+        setCalShareTitles(Boolean(calRes.data.share_event_titles));
+        setCalConnected(true);
+      } else {
+        setCalConnected(false);
+      }
 
       if (profRes.data?.coach_preferences && typeof profRes.data.coach_preferences === 'object') {
         setPrefs({ ...DEFAULT_PREFS, ...(profRes.data.coach_preferences as Partial<CoachPreferences>) });
@@ -346,6 +383,10 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
         throw new Error(json?.detail || json?.error || `HTTP ${resp.status}`);
       }
       setPlan(json.plan as DailyPlanRow);
+      if (json.calendar) {
+        setCalPreview(json.calendar as CalendarPreview);
+        setCalConnected(true);
+      }
       setShoppingDays(days);
       setSubTab('today');
     } catch (err: any) {
@@ -455,6 +496,67 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
     navigator.clipboard.writeText(lines.join('\n'));
     setCopiedList(true);
     setTimeout(() => setCopiedList(false), 2000);
+  };
+
+  const handleSaveAndTestCalendar = async (rebuildAfter = false) => {
+    if (!session?.user || !session.access_token) return;
+    const trimmed = calIcsUrl.trim();
+    if (!trimmed) return;
+    setCalSaving(true);
+    setErrorMsg(null);
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/functions/v1/bionic-coach`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'calendar_preview',
+          planDate: todayYmd,
+          icsUrl: trimmed,
+          timezone: calTimezone,
+          shareEventTitles: calShareTitles,
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json.ok || !json.calendar) {
+        throw new Error(json?.detail || json?.error || `HTTP ${resp.status}`);
+      }
+      await supabase.from('bionic_calendar_links').upsert(
+        {
+          user_id: session.user.id,
+          provider: trimmed.includes('google.com')
+            ? 'google_ics'
+            : trimmed.includes('icloud.com')
+              ? 'apple_ics'
+              : 'outlook_ics',
+          ics_url: trimmed,
+          timezone: calTimezone,
+          share_event_titles: calShareTitles,
+          last_fetched_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      );
+      setCalConnected(true);
+      setCalPreview(json.calendar as CalendarPreview);
+      if (rebuildAfter) {
+        await handleGeneratePlan();
+      }
+    } catch (err: any) {
+      setErrorMsg(String(err?.message ?? err));
+    } finally {
+      setCalSaving(false);
+    }
+  };
+
+  const handleDisconnectCalendar = async () => {
+    if (!session?.user) return;
+    await supabase.from('bionic_calendar_links').delete().eq('user_id', session.user.id);
+    setCalIcsUrl('');
+    setCalConnected(false);
+    setCalPreview(null);
   };
 
   const handleSavePrefs = async (regenerateAfter: boolean) => {
@@ -820,11 +922,16 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
             <Sparkles className="w-4 h-4 text-cyan-300" />
           </div>
           <div>
-            <h3 className="text-sm font-display font-bold text-white flex items-center gap-2">
+            <h3 className="text-sm font-display font-bold text-white flex flex-wrap items-center gap-2">
               Today&apos;s Autopilot Plan
               <span className="text-[10px] font-mono-num px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/30">
                 {benchmark.shortName}
               </span>
+              {calConnected && (
+                <span className="text-[10px] font-mono-num px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 flex items-center gap-1">
+                  <Calendar className="w-2.5 h-2.5" /> Cal Synced
+                </span>
+              )}
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
               {plan ? plan.summary_line : 'Concrete meals, Woolies shopping list & workout schedule — zero guesswork.'}
@@ -849,6 +956,14 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
               }`}
             >
               <ShoppingCart className="w-3 h-3" /> Woolies
+            </button>
+            <button
+              onClick={() => setSubTab('calendar')}
+              className={`px-2.5 py-1.5 rounded-lg font-semibold flex items-center gap-1 cursor-pointer ${
+                subTab === 'calendar' ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Calendar className="w-3 h-3" /> Cal
             </button>
             <button
               onClick={() => setSubTab('prefs')}
@@ -1519,7 +1634,160 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
         </div>
       )}
 
-      {/* ==================== TAB 3: USER PREFERENCES ==================== */}
+      {/* ==================== TAB 3: CALENDAR AUTOPILOT ==================== */}
+      {subTab === 'calendar' && (
+        <div className="space-y-3 text-xs">
+          <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-white flex items-center gap-1.5">
+                <Calendar className="w-4 h-4 text-cyan-400" />
+                Google / Apple / Outlook Calendar Autopilot
+              </span>
+              <span
+                className={`text-[10px] font-mono-num px-2 py-0.5 rounded-full border ${
+                  calConnected
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                }`}
+              >
+                {calConnected ? 'CONNECTED' : 'NOT CONNECTED'}
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Connect your read-only calendar feed so Today&apos;s Plan automatically slots workouts into your real free windows, leaves calorie headroom for evening dinners, and adjusts bedtime for early mornings tomorrow.
+            </p>
+            <div className="p-2.5 rounded-lg bg-slate-950/80 border border-slate-800 text-[11px] text-slate-300 space-y-1">
+              <div className="font-semibold text-cyan-300">Google Calendar (15-second setup):</div>
+              <div>1. Open <strong>calendar.google.com</strong> on desktop → click ⚙ <strong>Settings</strong>.</div>
+              <div>2. Click your calendar on the left → scroll to <strong>Integrate calendar</strong>.</div>
+              <div>3. Copy <strong>Secret address in iCal format</strong> (ends in <code className="text-emerald-300">basic.ics</code>) and paste below.</div>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            <div>
+              <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                Private Secret iCal (.ics) URL
+              </label>
+              <input
+                type="password"
+                value={calIcsUrl}
+                onChange={(e) => setCalIcsUrl(e.target.value)}
+                placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono-num text-white focus:border-cyan-400 outline-none"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+              <div>
+                <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                  Timezone
+                </label>
+                <input
+                  type="text"
+                  value={calTimezone}
+                  onChange={(e) => setCalTimezone(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-mono-num text-white"
+                />
+              </div>
+              <label className="flex items-start gap-2 text-[11px] text-slate-300 pt-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={calShareTitles}
+                  onChange={(e) => setCalShareTitles(e.target.checked)}
+                  className="accent-cyan-400 mt-0.5"
+                />
+                <span>
+                  Include event titles (leave unchecked to send only busy times &amp; generic labels like &quot;Meeting&quot; or &quot;Dining&quot;)
+                </span>
+              </label>
+            </div>
+
+            <div className="flex flex-wrap gap-2">
+              <button
+                disabled={calSaving || !calIcsUrl.trim()}
+                onClick={() => handleSaveAndTestCalendar(false)}
+                className="px-3.5 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs font-semibold text-cyan-200 cursor-pointer disabled:opacity-45"
+              >
+                {calSaving ? 'Testing Calendar…' : 'Save & Preview Schedule'}
+              </button>
+              <button
+                disabled={calSaving || generating || !calIcsUrl.trim()}
+                onClick={() => handleSaveAndTestCalendar(true)}
+                className="flex-1 py-2 px-3.5 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 text-slate-950 font-display font-bold text-xs cursor-pointer disabled:opacity-45"
+              >
+                Save &amp; Build Calendar-Aware Plan
+              </button>
+              {calConnected && (
+                <button
+                  onClick={handleDisconnectCalendar}
+                  className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-rose-950/50 border border-slate-700 text-xs text-rose-300 cursor-pointer"
+                >
+                  Disconnect
+                </button>
+              )}
+            </div>
+          </div>
+
+          {calPreview && (
+            <div className="p-3.5 rounded-xl bg-slate-900/75 border border-emerald-500/30 space-y-2.5">
+              <div className="text-[10px] font-mono-num uppercase tracking-wider text-emerald-300 font-bold">
+                Live Schedule Preview ({calPreview.todayDate} · {calPreview.timezone})
+              </div>
+
+              <div>
+                <div className="text-[11px] font-semibold text-white mb-1">
+                  Open Workout Windows (06:00–19:00):
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {calPreview.openWorkoutSlots.length > 0 ? (
+                    calPreview.openWorkoutSlots.map((slot, i) => (
+                      <span
+                        key={i}
+                        className="px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 font-mono-num text-[11px] text-emerald-200"
+                      >
+                        {slot.start}–{slot.end} ({slot.minutes}m)
+                      </span>
+                    ))
+                  ) : (
+                    <span className="text-slate-400">Fully packed day — short 15m walk breaks recommended.</span>
+                  )}
+                </div>
+              </div>
+
+              {calPreview.todayBusyBlocks.length > 0 && (
+                <div>
+                  <div className="text-[11px] font-semibold text-white mb-1">Today&apos;s Busy Blocks:</div>
+                  <div className="space-y-1 text-[11px] text-slate-300">
+                    {calPreview.todayBusyBlocks.map((b, i) => (
+                      <div key={i} className="font-mono-num">
+                        • {b.start}–{b.end} — <span className="font-sans text-slate-400">{b.label}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {calPreview.eveningDiningAlert && (
+                <div className="p-2 rounded-lg bg-amber-950/40 border border-amber-500/30 text-[11px] text-amber-200">
+                  🍽️ {calPreview.eveningDiningAlert}
+                </div>
+              )}
+
+              {calPreview.tomorrowFirstEvent && (
+                <div className="text-[11px] text-indigo-200">
+                  ⏰ Tomorrow&apos;s first event: <strong className="font-mono-num">{calPreview.tomorrowFirstEvent.start}</strong> ({calPreview.tomorrowFirstEvent.label})
+                  {calPreview.recommendedBedtimeFromCalendar && (
+                    <> · Suggested lights-out: <strong className="font-mono-num">{calPreview.recommendedBedtimeFromCalendar}</strong></>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 4: USER PREFERENCES ==================== */}
       {subTab === 'prefs' && (
         <div className="space-y-3 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
