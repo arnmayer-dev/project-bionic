@@ -13,6 +13,7 @@ import {
 } from 'recharts';
 import { Sliders, Layers, Sparkles, Scale, Droplets } from 'lucide-react';
 import { ClientDataset, Benchmark } from '../types/bionic';
+import { computeBodyCompTrends, simulateHallForbesTrajectory } from '../lib/physiologyEngine';
 
 interface BodyScanTabProps {
   client: ClientDataset;
@@ -49,82 +50,28 @@ export const BodyScanTab: React.FC<BodyScanTabProps> = ({ client, benchmark }) =
       100
   );
 
+  const trends = useMemo(() => computeBodyCompTrends(client), [client]);
+
   const simulation = useMemo(() => {
-    const bmr = cur.bmr;
-    const activityMult = 1.28 + liftDays * 0.055;
-    const tdee = Math.round(bmr * activityMult);
-    const dailyIntake = Math.max(1350, tdee - deficitKcal);
-
-    const sleepFactor = sleepHrs >= 7.2 ? 1.0 : sleepHrs >= 6.5 ? 0.72 : 0.4;
-    const targetProt = benchmark.weight * 1.9;
-    const proteinFactor = proteinGrams >= targetProt ? 1.0 : proteinGrams >= targetProt * 0.8 ? 0.8 : 0.55;
-    const hypertrophyFactor = Math.min(1.0, liftDays / 4) * sleepFactor * proteinFactor;
-
-    let fatKg = cur.fatMass;
-    let muscleKg = cur.muscleMass;
-    const boneAndOther = Math.max(2.0, cur.weight - cur.fatMass - cur.muscleMass);
-
-    const weeks: Array<{
-      week: number;
-      label: string;
-      weight: number;
-      bfPct: number;
-      muscle: number;
-      ffmi: number;
-    }> = [];
-
-    let etaWeek: number | null = null;
-
-    for (let w = 0; w <= 52; w++) {
-      const wt = fatKg + muscleKg + boneAndOther;
-      const bf = (fatKg / wt) * 100;
-      const ffm = wt - fatKg;
-      const ffmi = ffm / (client.profile.heightM ** 2);
-
-      weeks.push({
-        week: w,
-        label: `W${w}`,
-        weight: Number(wt.toFixed(1)),
-        bfPct: Number(bf.toFixed(1)),
-        muscle: Number(muscleKg.toFixed(1)),
-        ffmi: Number(ffmi.toFixed(2)),
-      });
-
-      if (etaWeek === null && bf <= benchmark.bfPct + 0.5) {
-        etaWeek = w;
-      }
-
-      if (bf > benchmark.bfPct + 0.3) {
-        const leanDamping = bf < 15 ? 0.85 : 1.0;
-        const weeklyFatLoss = ((deficitKcal * 7) / 7700) * leanDamping;
-        fatKg = Math.max(benchmark.fatMass - 0.4, fatKg - weeklyFatLoss);
-
-        const memoryBonus = muscleKg < client.snapshots.peak.muscleMass ? 0.09 : 0.04;
-        const catabolicPenalty = deficitKcal > 600 ? (deficitKcal - 600) * 0.0004 : 0;
-        const weeklyMuscleDelta =
-          memoryBonus * hypertrophyFactor - catabolicPenalty - (1 - sleepFactor) * 0.04;
-        muscleKg = Math.min(benchmark.muscleMass + 0.6, Math.max(30, muscleKg + weeklyMuscleDelta));
-      } else {
-        const weeklyMuscleGain = 0.085 * hypertrophyFactor;
-        muscleKg = Math.min(benchmark.muscleMass + 1.0, muscleKg + weeklyMuscleGain);
-        fatKg = Math.max(benchmark.fatMass - 0.3, Math.min(benchmark.fatMass + 0.4, fatKg + 0.01));
-      }
-    }
-
-    const kgVals = weeks.flatMap((x) => [x.weight, x.muscle]);
-    const kgMin = Math.max(25, Math.floor((Math.min(...kgVals) - 4) / 5) * 5);
-    const kgMax = Math.ceil((Math.max(...kgVals) + 4) / 5) * 5;
-
+    const res = simulateHallForbesTrajectory({
+      heightM: client.profile.heightM,
+      startFatKg: trends.trendFatMassKg,
+      startMuscleKg: trends.trendMuscleMassKg,
+      startWeightKg: trends.trendWeightKg,
+      peakMuscleKg: client.snapshots.peak.muscleMass,
+      benchmark,
+      deficitKcal,
+      liftDays,
+      proteinGrams,
+      sleepHrs,
+      stepsDaily: benchmark.stepsDaily,
+    });
     return {
-      tdee,
-      dailyIntake,
-      etaWeek,
-      week26: weeks[26],
-      week52: weeks[52],
-      weeks,
-      kgDomain: [kgMin, kgMax] as [number, number],
+      ...res,
+      tdee: res.baselineTdee,
+      dailyIntake: res.initialDailyIntake,
     };
-  }, [deficitKcal, liftDays, proteinGrams, sleepHrs, benchmark, cur, client]);
+  }, [deficitKcal, liftDays, proteinGrams, sleepHrs, benchmark, trends, client]);
 
   const bioSeries = useMemo(
     () => client.series.biometricsMonthly.filter((m) => m.visceralFat !== null),
@@ -337,7 +284,7 @@ export const BodyScanTab: React.FC<BodyScanTabProps> = ({ client, benchmark }) =
                 {benchmark.shortName} Transformation Simulator (Age {client.profile.age})
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
-                Anchored to BMR {cur.bmr.toLocaleString()} kcal · Target: {benchmark.actor} ({benchmark.weight}kg @ {benchmark.bfPct}% BF)
+                Hall/Forbes Engine · Start EMA {trends.trendWeightKg}kg ({trends.trendBfPct}% BF) · NEAT {benchmark.stepsDaily.toLocaleString()} steps · Adapt −{simulation.metabolicAdaptationKcal} kcal
               </p>
             </div>
             <div className="px-3 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-400/35 text-right shrink-0">
@@ -406,7 +353,7 @@ export const BodyScanTab: React.FC<BodyScanTabProps> = ({ client, benchmark }) =
                 className="w-full accent-amber-400 cursor-pointer"
               />
               <div className="text-[10px] font-mono-num text-slate-500 mt-1">
-                {(proteinGrams / benchmark.weight).toFixed(1)} g/kg goal wt
+                {simulation.proteinPerKgFfm} g/kg FFM · ~{simulation.projectedWeeklyFatLossKg} kg/wk fat
               </div>
             </div>
 

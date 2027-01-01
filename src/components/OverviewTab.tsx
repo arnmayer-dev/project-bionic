@@ -26,8 +26,11 @@ import {
   Zap,
   ShieldAlert,
   ArrowRight,
+  Gauge,
+  TrendingUp,
 } from 'lucide-react';
 import { ClientDataset, Benchmark } from '../types/bionic';
+import { runPhysiologyEngine } from '../lib/physiologyEngine';
 
 interface OverviewTabProps {
   client: ClientDataset;
@@ -49,6 +52,11 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   const cur = client.snapshots.current;
   const peak = client.snapshots.peak;
 
+  const physiology = useMemo(
+    () => runPhysiologyEngine(client, benchmark, latestOverride),
+    [client, benchmark, latestOverride]
+  );
+
   const activeWeight = latestOverride?.weight ?? cur.weight;
   const activeBf = latestOverride?.bfPct ?? cur.bfPct;
   const activeMuscle = latestOverride?.muscleMass ?? cur.muscleMass;
@@ -56,16 +64,17 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   const activeFfm = Number((activeWeight - activeFat).toFixed(2));
   const activeFfmi = Number((activeFfm / (client.profile.heightM ** 2)).toFixed(2));
 
-  const fatToLose = Math.max(0, Number((activeFat - benchmark.fatMass).toFixed(1)));
-  const muscleToBuild = Math.max(0, Number((benchmark.muscleMass - activeMuscle).toFixed(1)));
-  const bfGap = Number(Math.max(0, activeBf - benchmark.bfPct).toFixed(1));
+  const fatToLose = Math.max(0, Number((physiology.trends.trendFatMassKg - benchmark.fatMass).toFixed(1)));
+  const muscleToBuild = Math.max(0, Number((benchmark.muscleMass - physiology.trends.trendMuscleMassKg).toFixed(1)));
+  const bfGap = Number(Math.max(0, physiology.trends.trendBfPct - benchmark.bfPct).toFixed(1));
 
   const chartData = useMemo(() => {
     if (range === '1Y') {
-      return client.series.bodyCompRecentDaily.map((d) => ({
+      return physiology.trends.seriesWithTrend.map((d) => ({
         label: d.date.slice(5),
         fullDate: d.date,
         weight: d.weight,
+        trendWeight: d.trendWeight,
         bfPct: d.bfPct,
         muscleMass: d.muscleMass,
       }));
@@ -76,10 +85,11 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
       label: m.month,
       fullDate: m.month,
       weight: m.weight,
+      trendWeight: m.weight,
       bfPct: m.bfPct,
       muscleMass: m.muscleMass,
     }));
-  }, [range, client]);
+  }, [range, client, physiology.trends.seriesWithTrend]);
 
   // Dynamic Y axis domain so 61kg female clients and 104kg male clients both frame cleanly
   const kgDomain = useMemo(() => {
@@ -109,8 +119,122 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
     return HeartPulse;
   };
 
+  const readinessBadgeClass =
+    physiology.readiness.tier === 'PRIME'
+      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40'
+      : physiology.readiness.tier === 'STEADY'
+        ? 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
+        : 'bg-amber-500/20 text-amber-300 border-amber-400/40';
+
+  const topLever = physiology.bottlenecks[0] ?? null;
+
   return (
     <div className="space-y-6">
+      {/* ADAPTIVE PHYSIOLOGY ENGINE: DAILY READINESS & EMA TREND GPS */}
+      <div className="bionic-card-glow rounded-2xl p-4 sm:p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-11 h-11 rounded-xl bg-slate-900 border border-cyan-500/30 flex flex-col items-center justify-center shrink-0">
+              <span className="text-base font-mono-num font-bold text-white leading-none">
+                {physiology.readiness.score}
+              </span>
+              <span className="text-[8px] font-mono-num uppercase text-cyan-400 mt-0.5">RDY</span>
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-display font-bold text-white flex items-center gap-1.5">
+                  <Gauge className="w-3.5 h-3.5 text-cyan-400" />
+                  Daily Readiness &amp; Physiology GPS
+                </span>
+                <span className={`text-[10px] font-mono-num font-bold px-2 py-0.5 rounded-full border ${readinessBadgeClass}`}>
+                  {physiology.readiness.tier}
+                </span>
+                <span className="text-[10px] font-mono-num text-slate-400">
+                  Target: {benchmark.shortName}
+                </span>
+              </div>
+              <p className="text-xs text-slate-300 mt-1 leading-relaxed">
+                {physiology.readiness.trainingDirective}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-right">
+              <div className="text-[9px] font-mono-num uppercase tracking-wider text-slate-400">
+                7d EMA Trend
+              </div>
+              <div className="text-sm font-mono-num font-bold text-cyan-300">
+                {physiology.trends.trendWeightKg.toFixed(1)} kg
+                <span className="text-[10px] font-normal text-slate-400 ml-1">
+                  ({physiology.trends.scaleNoiseKg >= 0 ? '+' : ''}
+                  {physiology.trends.scaleNoiseKg.toFixed(1)} scale)
+                </span>
+              </div>
+            </div>
+            <div className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-right">
+              <div className="text-[9px] font-mono-num uppercase tracking-wider text-slate-400">
+                Hall/Forbes TDEE
+              </div>
+              <div className="text-sm font-mono-num font-bold text-emerald-300">
+                {physiology.defaultTrajectory.baselineTdee.toLocaleString()}
+                <span className="text-[10px] font-normal text-slate-400 ml-1">kcal</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 4 Personal-Baseline Signals */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          {physiology.readiness.signals.map((sig) => (
+            <div
+              key={sig.label}
+              className="rounded-xl bg-slate-900/75 border border-slate-800/90 px-3 py-2.5"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400 truncate">
+                  {sig.label}
+                </span>
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    sig.status === 'good'
+                      ? 'bg-emerald-400'
+                      : sig.status === 'caution'
+                        ? 'bg-rose-400'
+                        : 'bg-amber-400'
+                  }`}
+                />
+              </div>
+              <div className="text-xs font-mono-num font-bold text-white mt-0.5 truncate">
+                {sig.currentText}
+              </div>
+              <div className="text-[10px] font-mono-num text-slate-500 mt-0.5 truncate">
+                {sig.baselineText}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* #1 Preset Bottleneck Callout */}
+        {topLever && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-2 border-t border-slate-800/80">
+            <div className="flex items-start gap-2 text-xs">
+              <TrendingUp className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-semibold text-cyan-300">#1 Lever: {topLever.title}</span>
+                <span className="text-slate-400"> — {topLever.prescription}</span>
+              </div>
+            </div>
+            <button
+              onClick={() => onNavigate(topLever.targetTab)}
+              className="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-[11px] font-semibold text-cyan-200 flex items-center gap-1 shrink-0 cursor-pointer self-start sm:self-center"
+            >
+              Open <ArrowRight className="w-3 h-3" />
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* HERO: BIONIC STATUS & PHYSIQUE GAP */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Left: Bionic Score + Narrative */}
@@ -190,15 +314,15 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
           {/* 3-Stage Comparison Strip */}
           <div className="grid grid-cols-3 gap-2.5 mt-5 pt-4 border-t border-slate-800/80">
             <div className="bg-slate-900/70 rounded-xl p-3 border border-rose-500/20">
-              <div className="text-[10px] uppercase tracking-wider text-rose-400 font-semibold">
-                Now (Dec &apos;26)
+              <div className="text-[10px] uppercase tracking-wider text-rose-400 font-semibold truncate">
+                Now ({cur.date.slice(5)})
               </div>
               <div className="text-lg font-mono-num font-bold text-white mt-0.5">
                 {activeWeight.toFixed(1)}{' '}
                 <span className="text-xs font-normal text-slate-400">kg</span>
               </div>
               <div className="text-[11px] font-mono-num text-rose-300 whitespace-nowrap">
-                {activeBf.toFixed(1)}% · {activeMuscle.toFixed(1)}kg M
+                {activeBf.toFixed(1)}% · EMA {physiology.trends.trendWeightKg.toFixed(1)}
               </div>
             </div>
 
@@ -307,7 +431,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
               Physique Mission Gap
             </h3>
             <span className="text-[11px] font-mono-num px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/25">
-              ~{benchmark.weeksEst} WKS
+              ~{physiology.defaultTrajectory.etaWeek ?? benchmark.weeksEst} WKS
             </span>
           </div>
 
@@ -518,12 +642,25 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
                 yAxisId="kg"
                 type="monotone"
                 dataKey="weight"
-                name="Weight (kg)"
+                name="Scale Weight (kg)"
                 stroke="#00E5FF"
-                strokeWidth={2.2}
+                strokeOpacity={range === '1Y' ? 0.55 : 1}
+                strokeWidth={range === '1Y' ? 1.5 : 2.2}
                 fill="url(#weightFill)"
                 connectNulls
               />
+              {range === '1Y' && (
+                <Line
+                  yAxisId="kg"
+                  type="monotone"
+                  dataKey="trendWeight"
+                  name="7d EMA Trend (kg)"
+                  stroke="#F8FAFC"
+                  strokeWidth={2.4}
+                  dot={false}
+                  connectNulls
+                />
+              )}
               <Line
                 yAxisId="kg"
                 type="monotone"
@@ -550,8 +687,13 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
 
         <div className="flex flex-wrap items-center gap-5 mt-3 pt-3 border-t border-slate-800/70 text-xs text-slate-400">
           <span className="flex items-center gap-1.5">
-            <span className="w-3 h-0.5 bg-cyan-400 inline-block" /> Weight (kg)
+            <span className="w-3 h-0.5 bg-cyan-400 inline-block" /> Scale Wt (kg)
           </span>
+          {range === '1Y' && (
+            <span className="flex items-center gap-1.5">
+              <span className="w-3 h-0.5 bg-slate-100 inline-block" /> 7d EMA Trend
+            </span>
+          )}
           <span className="flex items-center gap-1.5">
             <span className="w-3 h-0.5 bg-emerald-400 inline-block" /> Muscle Mass (kg)
           </span>

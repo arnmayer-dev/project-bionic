@@ -357,13 +357,50 @@ export async function loadLiveVaultClient(
   const deepHrs = latestSleep?.deep ?? 0.6;
   const vo2 = lastVal('vo2max', 30);
 
-  // Average BP across 2026+ readings for stability
-  const recentBp = meas.filter((m) => m.systolic_mmhg !== null && String(m.measured_at) >= '2026-01-01');
+  const latestBpMonthRows = meas.filter((m) => m.systolic_mmhg !== null && m.diastolic_mmhg !== null);
+  const bpByMonth = new Map<string, Array<{ sys: number; dia: number }>>();
+  for (const m of latestBpMonthRows) {
+    const ym = String(m.measured_at).slice(0, 7);
+    const arr = bpByMonth.get(ym) ?? [];
+    arr.push({ sys: Number(m.systolic_mmhg), dia: Number(m.diastolic_mmhg) });
+    bpByMonth.set(ym, arr);
+  }
+  const bpMonthly = Array.from(bpByMonth.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([month, arr]) => ({
+      month,
+      systolic: avg(arr.map((x) => x.sys)),
+      diastolic: avg(arr.map((x) => x.dia)),
+      count: arr.length,
+    }));
+
+  const vo2ByMonth = new Map<string, number[]>();
+  for (const m of meas) {
+    if (m.vo2max === null || m.vo2max === undefined) continue;
+    const ym = String(m.measured_at).slice(0, 7);
+    const arr = vo2ByMonth.get(ym) ?? [];
+    arr.push(Number(m.vo2max));
+    vo2ByMonth.set(ym, arr);
+  }
+  const vo2Monthly = Array.from(vo2ByMonth.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([month, arr]) => ({
+      month,
+      value: avg(arr),
+    }));
+
+  // Average BP across the most recent 14 days (or 2026+ fallback) so Hilo daily summaries show promptly
+  const fourteenDaysAgoIso = new Date(Date.now() - 14 * 86400 * 1000).toISOString();
+  const recent14dBp = latestBpMonthRows.filter((m) => String(m.measured_at) >= fourteenDaysAgoIso);
+  const recentBpPool =
+    recent14dBp.length > 0
+      ? recent14dBp
+      : latestBpMonthRows.filter((m) => String(m.measured_at) >= '2026-01-01');
   const bpSys = Math.round(
-    avg(recentBp.map((x) => Number(x.systolic_mmhg))) ?? lastVal('systolic_mmhg', 117)
+    avg(recentBpPool.map((x) => Number(x.systolic_mmhg))) ?? lastVal('systolic_mmhg', 117)
   );
   const bpDia = Math.round(
-    avg(recentBp.map((x) => Number(x.diastolic_mmhg))) ?? lastVal('diastolic_mmhg', 77)
+    avg(recentBpPool.map((x) => Number(x.diastolic_mmhg))) ?? lastVal('diastolic_mmhg', 77)
   );
 
   const nerve = Math.round(lastVal('nerve_health_score', 32));
@@ -606,8 +643,8 @@ export async function loadLiveVaultClient(
       biometricsMonthly,
       sleepMonthly,
       sleepRecent90,
-      bpMonthly: [],
-      vo2Monthly: [],
+      bpMonthly,
+      vo2Monthly,
       stepsMonthly,
       stepsYearly: [],
       activitiesYearly: [],
