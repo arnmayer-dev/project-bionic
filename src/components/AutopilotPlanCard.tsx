@@ -1,0 +1,1221 @@
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import {
+  Sparkles,
+  RefreshCw,
+  Check,
+  CheckCircle2,
+  Circle,
+  ShoppingCart,
+  SlidersHorizontal,
+  Dumbbell,
+  Utensils,
+  Camera,
+  Send,
+  Copy,
+  Trash2,
+  ArrowLeftRight,
+  Clock,
+  Moon,
+  Footprints,
+  Lock,
+  AlertCircle,
+  Plus,
+  X,
+} from 'lucide-react';
+import type { Session } from '@supabase/supabase-js';
+import { supabase, SUPABASE_URL } from '../lib/supabase';
+import type { Benchmark } from '../types/bionic';
+import type { AnonymizedCoachSummary } from '../lib/physiologyEngine';
+
+export interface CoachPreferences {
+  supermarket: string;
+  mealRhythm: string;
+  cookingEffort: string;
+  likedFoods: string;
+  neverEat: string;
+  equipment: string;
+  trainingWindow: string;
+  wakeTime: string;
+}
+
+const DEFAULT_PREFS: CoachPreferences = {
+  supermarket: 'Australia — Woolworths (Woolies)',
+  mealRhythm: '3 meals + 1 protein snack',
+  cookingEffort: 'Simple & fast (10–15 min max)',
+  likedFoods:
+    'Steak, chicken breast, eggs, Atlantic salmon, high-protein Greek yoghurt, berries, rolled oats, whey protein, coffee, salad greens',
+  neverEat: '',
+  equipment: 'Full gym (barbells, dumbbells, cables, indoor bike)',
+  trainingWindow: 'Late afternoon (17:00–18:30, finish before 19:00)',
+  wakeTime: '06:30',
+};
+
+interface PlanMeal {
+  id: string;
+  slot: string;
+  time: string;
+  title: string;
+  woolies_items: string[];
+  prep_minutes: number;
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  instructions: string;
+  eaten?: boolean;
+}
+
+interface PlanWorkout {
+  time_window?: string;
+  title?: string;
+  duration_min?: number;
+  why?: string;
+  steps_plan?: string;
+  exercises?: string[];
+}
+
+interface ShoppingItem {
+  id: string;
+  aisle: string;
+  item: string;
+  quantity: string;
+  checked?: boolean;
+}
+
+interface DailyPlanRow {
+  id: string;
+  plan_date: string;
+  preset_id: string;
+  model: string;
+  summary_line: string;
+  target_kcal: number;
+  target_protein_g: number;
+  target_steps: number;
+  bedtime_target: string;
+  meals: PlanMeal[];
+  workout: PlanWorkout;
+  shopping_list: ShoppingItem[];
+  shopping_days: number;
+}
+
+interface NutritionLogRow {
+  id: string;
+  log_date: string;
+  meal_slot: string;
+  source: string;
+  title: string;
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  plan_meal_id: string | null;
+}
+
+interface FoodEstimate {
+  title: string;
+  items: Array<{ name: string; portion: string; calories: number; protein_g: number }>;
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+  coaching_tip: string;
+}
+
+interface AutopilotPlanCardProps {
+  session: Session | null;
+  isLiveVault: boolean;
+  benchmark: Benchmark;
+  coachSummary: AnonymizedCoachSummary;
+  onOpenVault: () => void;
+}
+
+function getLocalTodayYmd(): string {
+  const now = new Date();
+  return [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+  ].join('-');
+}
+
+async function resizeImageToBase64(file: File, maxDim = 900): Promise<{ base64: string; mimeType: string }> {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+  const w = Math.max(1, Math.round(bitmap.width * scale));
+  const h = Math.max(1, Math.round(bitmap.height * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas unavailable');
+  ctx.drawImage(bitmap, 0, 0, w, h);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+  const base64 = dataUrl.split(',')[1] ?? '';
+  return { base64, mimeType: 'image/jpeg' };
+}
+
+export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
+  session,
+  isLiveVault,
+  benchmark,
+  coachSummary,
+  onOpenVault,
+}) => {
+  const [subTab, setSubTab] = useState<'today' | 'shop' | 'prefs'>('today');
+  const [plan, setPlan] = useState<DailyPlanRow | null>(null);
+  const [logs, setLogs] = useState<NutritionLogRow[]>([]);
+  const [prefs, setPrefs] = useState<CoachPreferences>(DEFAULT_PREFS);
+  const [shoppingDays, setShoppingDays] = useState<3 | 7>(3);
+
+  const [loading, setLoading] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [swappingMealId, setSwappingMealId] = useState<string | null>(null);
+  const [savingPrefs, setSavingPrefs] = useState(false);
+  const [copiedList, setCopiedList] = useState(false);
+  const [copiedErr, setCopiedErr] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Off-plan meal scanner (Photo or Quick Text)
+  const [offPlanOpen, setOffPlanOpen] = useState(false);
+  const [foodText, setFoodText] = useState('');
+  const [photoPreview, setPhotoPreview] = useState<string | null>(null);
+  const [photoPayload, setPhotoPayload] = useState<{ base64: string; mimeType: string } | null>(null);
+  const [estimatingFood, setEstimatingFood] = useState(false);
+  const [foodEstimate, setFoodEstimate] = useState<FoodEstimate | null>(null);
+  const [portionMult, setPortionMult] = useState<number>(1);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Plain-English Ask Coach
+  const [askText, setAskText] = useState('');
+  const [asking, setAsking] = useState(false);
+  const [chatHistory, setChatHistory] = useState<Array<{ role: 'user' | 'coach'; text: string }>>([]);
+
+  const todayYmd = getLocalTodayYmd();
+
+  const loadData = useCallback(async () => {
+    if (!session?.user || !isLiveVault) {
+      setPlan(null);
+      setLogs([]);
+      return;
+    }
+    setLoading(true);
+    try {
+      const [profRes, planRes, logsRes] = await Promise.all([
+        supabase
+          .from('bionic_profiles')
+          .select('coach_preferences')
+          .eq('user_id', session.user.id)
+          .maybeSingle(),
+        supabase
+          .from('bionic_daily_plans')
+          .select('*')
+          .eq('user_id', session.user.id)
+          .eq('preset_id', benchmark.id)
+          .order('plan_date', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from('bionic_nutrition_logs')
+          .select('*')
+          .eq('user_id', session.user.id)
+          .eq('log_date', todayYmd)
+          .order('logged_at', { ascending: true }),
+      ]);
+
+      if (profRes.data?.coach_preferences && typeof profRes.data.coach_preferences === 'object') {
+        setPrefs({ ...DEFAULT_PREFS, ...(profRes.data.coach_preferences as Partial<CoachPreferences>) });
+      }
+      if (planRes.data) {
+        const p = planRes.data as DailyPlanRow;
+        setPlan(p);
+        setShoppingDays(p.shopping_days === 7 ? 7 : 3);
+      } else {
+        setPlan(null);
+      }
+      setLogs((logsRes.data as NutritionLogRow[]) ?? []);
+    } finally {
+      setLoading(false);
+    }
+  }, [session?.user, isLiveVault, benchmark.id, todayYmd]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
+
+  // Live daily nutrition totals from today's logs
+  const eatenKcal = logs.reduce((s, r) => s + Number(r.calories || 0), 0);
+  const eatenProtein = Math.round(logs.reduce((s, r) => s + Number(r.protein_g || 0), 0));
+  const targetKcal = plan?.target_kcal ?? coachSummary.trajectory.recommendedIntakeKcal;
+  const targetProtein = plan?.target_protein_g ?? coachSummary.trajectory.recommendedProteinG;
+  const remKcal = Math.max(0, targetKcal - eatenKcal);
+  const remProtein = Math.max(0, targetProtein - eatenProtein);
+
+  const eatenMealIds = new Set(logs.map((l) => l.plan_meal_id).filter(Boolean));
+  const offPlanLogs = logs.filter((l) => !l.plan_meal_id);
+
+  const handleGeneratePlan = async (daysOverride?: 3 | 7, prefsOverride?: CoachPreferences) => {
+    if (!session?.access_token) return;
+    setGenerating(true);
+    setErrorMsg(null);
+    const days = daysOverride ?? shoppingDays;
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/functions/v1/bionic-coach`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'day_plan',
+          planDate: todayYmd,
+          presetLabel: benchmark.label,
+          summary: coachSummary,
+          preferences: prefsOverride ?? prefs,
+          shoppingDays: days,
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json.ok) {
+        throw new Error(json?.detail || json?.error || `HTTP ${resp.status}`);
+      }
+      setPlan(json.plan as DailyPlanRow);
+      setShoppingDays(days);
+      setSubTab('today');
+    } catch (err: any) {
+      setErrorMsg(String(err?.message ?? err));
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleToggleMealEaten = async (meal: PlanMeal) => {
+    if (!session?.user) return;
+    setErrorMsg(null);
+    const existing = logs.find((l) => l.plan_meal_id === meal.id);
+
+    if (existing) {
+      setLogs((prev) => prev.filter((l) => l.id !== existing.id));
+      await supabase.from('bionic_nutrition_logs').delete().eq('id', existing.id);
+    } else {
+      const insertRow = {
+        user_id: session.user.id,
+        log_date: todayYmd,
+        meal_slot: meal.slot.toLowerCase(),
+        source: 'plan',
+        title: meal.title,
+        items: meal.woolies_items,
+        calories: meal.calories,
+        protein_g: meal.protein_g,
+        carbs_g: meal.carbs_g,
+        fat_g: meal.fat_g,
+        plan_meal_id: meal.id,
+      };
+      const { data, error } = await supabase
+        .from('bionic_nutrition_logs')
+        .insert(insertRow)
+        .select('*')
+        .single();
+      if (!error && data) {
+        setLogs((prev) => [...prev, data as NutritionLogRow]);
+      }
+    }
+  };
+
+  const handleSwapMeal = async (meal: PlanMeal) => {
+    if (!session?.access_token || !plan || swappingMealId) return;
+    setSwappingMealId(meal.id);
+    setErrorMsg(null);
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/functions/v1/bionic-coach`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'swap_meal',
+          currentMeal: meal,
+          preferences: prefs,
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json.ok) {
+        throw new Error(json?.detail || json?.error || `HTTP ${resp.status}`);
+      }
+      const nextMeal = json.meal as PlanMeal;
+      const updatedMeals = plan.meals.map((m) => (m.id === meal.id ? nextMeal : m));
+      setPlan({ ...plan, meals: updatedMeals });
+      await supabase
+        .from('bionic_daily_plans')
+        .update({ meals: updatedMeals, updated_at: new Date().toISOString() })
+        .eq('id', plan.id);
+    } catch (err: any) {
+      setErrorMsg(String(err?.message ?? err));
+    } finally {
+      setSwappingMealId(null);
+    }
+  };
+
+  const handleToggleShoppingItem = async (itemId: string) => {
+    if (!plan) return;
+    const updated = plan.shopping_list.map((it) =>
+      it.id === itemId ? { ...it, checked: !it.checked } : it
+    );
+    setPlan({ ...plan, shopping_list: updated });
+    await supabase
+      .from('bionic_daily_plans')
+      .update({ shopping_list: updated, updated_at: new Date().toISOString() })
+      .eq('id', plan.id);
+  };
+
+  const handleCopyShoppingList = () => {
+    if (!plan) return;
+    const grouped = new Map<string, ShoppingItem[]>();
+    for (const item of plan.shopping_list) {
+      const arr = grouped.get(item.aisle) ?? [];
+      arr.push(item);
+      grouped.set(item.aisle, arr);
+    }
+    const lines: string[] = [`Woolworths Shopping List (${plan.shopping_days} days — ${benchmark.shortName})`];
+    for (const [aisle, items] of grouped.entries()) {
+      lines.push(`\n${aisle}:`);
+      for (const it of items) {
+        lines.push(`${it.checked ? '[x]' : '[ ]'} ${it.item} — ${it.quantity}`);
+      }
+    }
+    navigator.clipboard.writeText(lines.join('\n'));
+    setCopiedList(true);
+    setTimeout(() => setCopiedList(false), 2000);
+  };
+
+  const handleSavePrefs = async (regenerateAfter: boolean) => {
+    if (!session?.user) return;
+    setSavingPrefs(true);
+    setErrorMsg(null);
+    try {
+      await supabase
+        .from('bionic_profiles')
+        .update({ coach_preferences: prefs, updated_at: new Date().toISOString() })
+        .eq('user_id', session.user.id);
+      if (regenerateAfter) {
+        await handleGeneratePlan(shoppingDays, prefs);
+      } else {
+        setSubTab('today');
+      }
+    } finally {
+      setSavingPrefs(false);
+    }
+  };
+
+  const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const resized = await resizeImageToBase64(file);
+      setPhotoPayload(resized);
+      setPhotoPreview(`data:${resized.mimeType};base64,${resized.base64}`);
+      setFoodEstimate(null);
+    } catch (err: any) {
+      setErrorMsg(String(err?.message ?? err));
+    }
+  };
+
+  const handleEstimateFood = async () => {
+    if (!session?.access_token || (!foodText.trim() && !photoPayload)) return;
+    setEstimatingFood(true);
+    setErrorMsg(null);
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/functions/v1/bionic-coach`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'estimate_food',
+          text: foodText.trim(),
+          imageBase64: photoPayload?.base64,
+          imageMimeType: photoPayload?.mimeType,
+          preferences: prefs,
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json.ok) {
+        throw new Error(json?.detail || json?.error || `HTTP ${resp.status}`);
+      }
+      setFoodEstimate(json.estimate as FoodEstimate);
+      setPortionMult(1);
+    } catch (err: any) {
+      setErrorMsg(String(err?.message ?? err));
+    } finally {
+      setEstimatingFood(false);
+    }
+  };
+
+  const handleConfirmLogFood = async () => {
+    if (!session?.user || !foodEstimate) return;
+    const insertRow = {
+      user_id: session.user.id,
+      log_date: todayYmd,
+      meal_slot: 'offplan',
+      source: photoPayload ? 'photo' : 'text',
+      title: portionMult === 1 ? foodEstimate.title : `${foodEstimate.title} (${portionMult}×)`,
+      items: foodEstimate.items,
+      calories: Math.round(foodEstimate.calories * portionMult),
+      protein_g: Number((foodEstimate.protein_g * portionMult).toFixed(1)),
+      carbs_g: Number((foodEstimate.carbs_g * portionMult).toFixed(1)),
+      fat_g: Number((foodEstimate.fat_g * portionMult).toFixed(1)),
+      fiber_g: Number((foodEstimate.fiber_g * portionMult).toFixed(1)),
+    };
+    const { data } = await supabase
+      .from('bionic_nutrition_logs')
+      .insert(insertRow)
+      .select('*')
+      .single();
+    if (data) {
+      setLogs((prev) => [...prev, data as NutritionLogRow]);
+    }
+    setFoodText('');
+    setPhotoPreview(null);
+    setPhotoPayload(null);
+    setFoodEstimate(null);
+    setOffPlanOpen(false);
+  };
+
+  const handleDeleteLog = async (id: string) => {
+    setLogs((prev) => prev.filter((l) => l.id !== id));
+    await supabase.from('bionic_nutrition_logs').delete().eq('id', id);
+  };
+
+  const handleAsk = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = askText.trim();
+    if (!q || !session?.access_token || asking) return;
+    setAsking(true);
+    setErrorMsg(null);
+    setAskText('');
+    const nextHist = [...chatHistory, { role: 'user' as const, text: q }];
+    setChatHistory(nextHist);
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/functions/v1/bionic-coach`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'ask',
+          question: q,
+          presetLabel: benchmark.label,
+          summary: coachSummary,
+          preferences: prefs,
+          todayNutrition: {
+            targetKcal,
+            targetProtein,
+            eatenKcal,
+            eatenProtein,
+            remainingKcal: remKcal,
+            remainingProtein: remProtein,
+            loggedMeals: logs.map((l) => `${l.title} (${l.calories} kcal, ${l.protein_g}g P)`),
+          },
+          history: chatHistory.slice(-6),
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json.ok) {
+        throw new Error(json?.detail || json?.error || `HTTP ${resp.status}`);
+      }
+      setChatHistory([...nextHist, { role: 'coach', text: String(json.answer ?? '') }]);
+    } catch (err: any) {
+      setErrorMsg(String(err?.message ?? err));
+    } finally {
+      setAsking(false);
+    }
+  };
+
+  if (!session || !isLiveVault) {
+    return (
+      <div className="bionic-card rounded-2xl p-4 sm:p-5 border border-cyan-500/20 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-start gap-3">
+          <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center shrink-0">
+            <Sparkles className="w-4 h-4 text-cyan-300" />
+          </div>
+          <div>
+            <h3 className="text-sm font-display font-bold text-white">
+              Daily Execution Plan &amp; Woolies Shopping List
+            </h3>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Sign into your Private Cloud Vault to generate concrete daily meals, 1-tap meal check-off, off-plan photo scanning, and aisle-grouped shopping lists toward {benchmark.shortName}.
+            </p>
+          </div>
+        </div>
+        <button
+          onClick={onOpenVault}
+          className="px-3.5 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/35 text-xs font-semibold text-cyan-200 flex items-center gap-1.5 shrink-0 cursor-pointer self-start sm:self-center"
+        >
+          <Lock className="w-3.5 h-3.5" /> Unlock Vault
+        </button>
+      </div>
+    );
+  }
+
+  // Group shopping list by aisle
+  const shoppingByAisle = new Map<string, ShoppingItem[]>();
+  for (const item of plan?.shopping_list ?? []) {
+    const arr = shoppingByAisle.get(item.aisle) ?? [];
+    arr.push(item);
+    shoppingByAisle.set(item.aisle, arr);
+  }
+
+  return (
+    <div className="bionic-card rounded-2xl p-4 sm:p-5 border border-cyan-500/30 space-y-4">
+      {/* Header + Sub-tabs */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400/25 to-emerald-400/20 border border-cyan-400/35 flex items-center justify-center shrink-0">
+            <Sparkles className="w-4 h-4 text-cyan-300" />
+          </div>
+          <div>
+            <h3 className="text-sm font-display font-bold text-white flex items-center gap-2">
+              Today&apos;s Autopilot Plan
+              <span className="text-[10px] font-mono-num px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-400/30">
+                {benchmark.shortName}
+              </span>
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5">
+              {plan ? plan.summary_line : 'Concrete meals, Woolies shopping list & workout schedule — zero guesswork.'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="flex bg-slate-900 p-0.5 rounded-xl border border-slate-800 text-[11px]">
+            <button
+              onClick={() => setSubTab('today')}
+              className={`px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                subTab === 'today' ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Today
+            </button>
+            <button
+              onClick={() => setSubTab('shop')}
+              className={`px-2.5 py-1.5 rounded-lg font-semibold flex items-center gap-1 cursor-pointer ${
+                subTab === 'shop' ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <ShoppingCart className="w-3 h-3" /> Woolies
+            </button>
+            <button
+              onClick={() => setSubTab('prefs')}
+              className={`px-2.5 py-1.5 rounded-lg font-semibold flex items-center gap-1 cursor-pointer ${
+                subTab === 'prefs' ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <SlidersHorizontal className="w-3 h-3" /> Prefs
+            </button>
+          </div>
+
+          <button
+            disabled={generating}
+            onClick={() => handleGeneratePlan()}
+            className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 text-slate-950 font-display font-bold text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${generating ? 'animate-spin' : ''}`} />
+            {generating ? 'Building…' : plan ? 'New Plan' : 'Build Today'}
+          </button>
+        </div>
+      </div>
+
+      {/* Error banner (selectable + 1-tap Copy) */}
+      {errorMsg && (
+        <div className="p-3 rounded-xl bg-rose-950/45 border border-rose-500/40 text-xs text-rose-200 flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2 select-text">
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+            <span className="break-all">{errorMsg}</span>
+          </div>
+          <button
+            onClick={() => {
+              navigator.clipboard.writeText(errorMsg);
+              setCopiedErr(true);
+              setTimeout(() => setCopiedErr(false), 1800);
+            }}
+            className="px-2 py-1 rounded-lg bg-rose-900/60 text-[10px] text-rose-100 shrink-0 cursor-pointer"
+          >
+            {copiedErr ? 'Copied' : 'Copy'}
+          </button>
+        </div>
+      )}
+
+      {/* ==================== TAB 1: TODAY'S PLAN ==================== */}
+      {subTab === 'today' && (
+        <div className="space-y-4">
+          {/* Live Macro Budget Progress Bar */}
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="flex justify-between text-[11px] mb-1">
+                <span className="text-slate-400">Calories Today</span>
+                <span className="font-mono-num font-bold text-white">
+                  {eatenKcal} <span className="text-slate-500">/ {targetKcal}</span>
+                </span>
+              </div>
+              <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className={`h-full rounded-full transition-all ${
+                    eatenKcal > targetKcal + 120 ? 'bg-rose-400' : 'bg-cyan-400'
+                  }`}
+                  style={{ width: `${Math.min(100, Math.round((eatenKcal / Math.max(1, targetKcal)) * 100))}%` }}
+                />
+              </div>
+              <div className="text-[10px] font-mono-num text-slate-400 mt-1">
+                {remKcal > 0 ? `${remKcal} kcal left` : 'Daily budget reached'}
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-900/80 border border-slate-800">
+              <div className="flex justify-between text-[11px] mb-1">
+                <span className="text-slate-400">Protein Today</span>
+                <span className="font-mono-num font-bold text-emerald-300">
+                  {eatenProtein}g <span className="text-slate-500">/ {targetProtein}g</span>
+                </span>
+              </div>
+              <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-emerald-400 rounded-full transition-all"
+                  style={{ width: `${Math.min(100, Math.round((eatenProtein / Math.max(1, targetProtein)) * 100))}%` }}
+                />
+              </div>
+              <div className="text-[10px] font-mono-num text-slate-400 mt-1">
+                {remProtein > 0 ? `${remProtein}g protein left` : 'Protein goal hit!'}
+              </div>
+            </div>
+          </div>
+
+          {loading && !plan ? (
+            <div className="text-xs text-slate-400 py-2">Loading today&apos;s plan…</div>
+          ) : !plan ? (
+            <div className="p-4 rounded-xl bg-slate-900/70 border border-slate-800 text-xs text-slate-300 space-y-2.5">
+              <div className="font-semibold text-white">Ready to build your day around {prefs.supermarket}</div>
+              <p className="text-slate-400 leading-relaxed">
+                Check <strong>Prefs</strong> first if there are foods you never eat, or tap{' '}
+                <strong className="text-cyan-300">Build Today</strong> to generate exact meals, a Woolies shopping list, and today&apos;s workout hitting{' '}
+                <span className="font-mono-num text-white">{targetKcal} kcal / {targetProtein}g protein</span>.
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Meals List */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="text-[11px] font-mono-num uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                    <Utensils className="w-3.5 h-3.5 text-amber-300" /> Today&apos;s Meals ({prefs.supermarket.split('—')[1]?.trim() || 'Woolies'})
+                  </div>
+                  <button
+                    onClick={() => setOffPlanOpen((v) => !v)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-cyan-500/35 text-[11px] font-semibold text-cyan-300 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" /> Off-Plan Meal
+                  </button>
+                </div>
+
+                {/* Off-Plan Photo / Quick Text Scanner Drawer */}
+                {offPlanOpen && (
+                  <div className="p-3.5 rounded-xl bg-slate-950/90 border border-cyan-400/40 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-white">
+                        Log Off-Plan Meal (Photo or Quick Description)
+                      </span>
+                      <button
+                        onClick={() => {
+                          setOffPlanOpen(false);
+                          setFoodEstimate(null);
+                        }}
+                        className="text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex gap-2">
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={handlePhotoSelected}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-cyan-300 font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                      >
+                        <Camera className="w-3.5 h-3.5" /> Photo
+                      </button>
+                      <input
+                        type="text"
+                        value={foodText}
+                        onChange={(e) => setFoodText(e.target.value)}
+                        placeholder="e.g. Flat white + 2 eggs on sourdough"
+                        className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:border-cyan-400 outline-none"
+                      />
+                    </div>
+
+                    {photoPreview && (
+                      <div className="flex items-center gap-2.5">
+                        <img
+                          src={photoPreview}
+                          alt="Meal preview"
+                          className="w-16 h-16 rounded-lg object-cover border border-slate-700"
+                        />
+                        <button
+                          onClick={() => {
+                            setPhotoPreview(null);
+                            setPhotoPayload(null);
+                          }}
+                          className="text-[11px] text-rose-300 hover:underline cursor-pointer"
+                        >
+                          Remove photo
+                        </button>
+                      </div>
+                    )}
+
+                    {!foodEstimate ? (
+                      <button
+                        disabled={estimatingFood || (!foodText.trim() && !photoPayload)}
+                        onClick={handleEstimateFood}
+                        className="w-full py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs font-semibold text-cyan-200 cursor-pointer disabled:opacity-40"
+                      >
+                        {estimatingFood ? 'Estimating calories & protein…' : 'Estimate Macros'}
+                      </button>
+                    ) : (
+                      <div className="p-3 rounded-xl bg-slate-900 border border-emerald-500/30 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold text-white">{foodEstimate.title}</span>
+                          <span className="text-xs font-mono-num font-bold text-emerald-300">
+                            {Math.round(foodEstimate.calories * portionMult)} kcal ·{' '}
+                            {Math.round(foodEstimate.protein_g * portionMult)}g P
+                          </span>
+                        </div>
+                        <ul className="text-[11px] text-slate-400 space-y-0.5">
+                          {foodEstimate.items.map((it, i) => (
+                            <li key={i}>
+                              • {it.name} ({it.portion}) — {Math.round(it.calories * portionMult)} kcal, {Math.round(it.protein_g * portionMult)}g P
+                            </li>
+                          ))}
+                        </ul>
+                        <div className="text-[11px] text-cyan-200">{foodEstimate.coaching_tip}</div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] text-slate-400 mr-1">Portion:</span>
+                          {[0.5, 0.75, 1, 1.25, 1.5].map((m) => (
+                            <button
+                              key={m}
+                              onClick={() => setPortionMult(m)}
+                              className={`px-2 py-1 rounded-lg text-[11px] font-mono-num cursor-pointer ${
+                                portionMult === m
+                                  ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/40'
+                                  : 'bg-slate-800 text-slate-400'
+                              }`}
+                            >
+                              {m}×
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          onClick={handleConfirmLogFood}
+                          className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display font-bold text-xs cursor-pointer"
+                        >
+                          Log Meal
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {plan.meals.map((meal) => {
+                  const isEaten = eatenMealIds.has(meal.id);
+                  const isSwapping = swappingMealId === meal.id;
+                  return (
+                    <div
+                      key={meal.id}
+                      className={`p-3.5 rounded-xl border transition ${
+                        isEaten
+                          ? 'bg-emerald-950/25 border-emerald-500/35'
+                          : 'bg-slate-900/75 border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[10px] font-mono-num uppercase px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300">
+                              {meal.time} · {meal.slot}
+                            </span>
+                            <span className="text-[10px] font-mono-num text-slate-400 flex items-center gap-1">
+                              <Clock className="w-2.5 h-2.5" /> {meal.prep_minutes}m
+                            </span>
+                          </div>
+                          <div className="text-xs sm:text-sm font-bold text-white mt-1">
+                            {meal.title}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="text-xs font-mono-num font-bold text-white">
+                            {meal.calories} kcal
+                          </div>
+                          <div className="text-[11px] font-mono-num text-emerald-300">
+                            {meal.protein_g}g protein
+                          </div>
+                        </div>
+                      </div>
+
+                      <ul className="mt-2 space-y-0.5 text-[11px] text-slate-300">
+                        {meal.woolies_items.map((item, idx) => (
+                          <li key={idx} className="leading-snug">
+                            • {item}
+                          </li>
+                        ))}
+                      </ul>
+                      <p className="text-[11px] text-slate-400 mt-1.5 leading-snug">
+                        {meal.instructions}
+                      </p>
+
+                      <div className="flex items-center gap-2 mt-3 pt-2.5 border-t border-slate-800/80">
+                        <button
+                          onClick={() => handleToggleMealEaten(meal)}
+                          className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                            isEaten
+                              ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/40'
+                              : 'bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35'
+                          }`}
+                        >
+                          {isEaten ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Circle className="w-3.5 h-3.5" />}
+                          {isEaten ? 'Eaten ✓' : 'Ate This'}
+                        </button>
+                        <button
+                          disabled={isSwapping || isEaten}
+                          onClick={() => handleSwapMeal(meal)}
+                          className="py-1.5 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-300 flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                        >
+                          <ArrowLeftRight className={`w-3 h-3 ${isSwapping ? 'animate-spin' : ''}`} />
+                          {isSwapping ? 'Swapping…' : 'Swap'}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {/* Off-plan logged meals today */}
+                {offPlanLogs.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <div className="text-[10px] font-mono-num uppercase tracking-wider text-slate-400">
+                      Off-Plan Logged Today
+                    </div>
+                    {offPlanLogs.map((l) => (
+                      <div
+                        key={l.id}
+                        className="px-3 py-2 rounded-xl bg-slate-900/70 border border-slate-800 flex items-center justify-between text-xs"
+                      >
+                        <div>
+                          <span className="text-white font-semibold">{l.title}</span>
+                          <span className="text-slate-400 font-mono-num ml-2">
+                            {l.calories} kcal · {l.protein_g}g P
+                          </span>
+                        </div>
+                        <button
+                          onClick={() => handleDeleteLog(l.id)}
+                          className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                          aria-label="Delete log"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Today's Workout, Steps & Bedtime */}
+              {plan.workout?.title && (
+                <div className="p-3.5 rounded-xl bg-slate-900/80 border border-emerald-500/25 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-white flex items-center gap-1.5">
+                      <Dumbbell className="w-4 h-4 text-emerald-400" />
+                      {plan.workout.title}
+                    </div>
+                    <span className="text-[10px] font-mono-num px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      {plan.workout.time_window} · {plan.workout.duration_min}m
+                    </span>
+                  </div>
+                  {plan.workout.why && (
+                    <p className="text-[11px] text-slate-400">{plan.workout.why}</p>
+                  )}
+                  {Array.isArray(plan.workout.exercises) && plan.workout.exercises.length > 0 && (
+                    <ul className="space-y-1 text-xs text-slate-200 pt-0.5">
+                      {plan.workout.exercises.map((ex, i) => (
+                        <li key={i}>• {ex}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-800/80 text-[11px] text-slate-300">
+                    <div className="flex items-start gap-1.5">
+                      <Footprints className="w-3.5 h-3.5 text-cyan-400 shrink-0 mt-0.5" />
+                      <span>{plan.workout.steps_plan}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Moon className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span>
+                        Lights out target: <strong className="text-white font-mono-num">{plan.bedtime_target}</strong>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+
+          {/* Compact Plain-English Ask Coach */}
+          <div className="pt-2 border-t border-slate-800/80 space-y-2">
+            {chatHistory.length > 0 && (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                {chatHistory.map((turn, idx) => (
+                  <div
+                    key={idx}
+                    className={`p-2.5 rounded-xl text-xs leading-relaxed whitespace-pre-line select-text ${
+                      turn.role === 'user'
+                        ? 'bg-cyan-500/15 border border-cyan-400/30 text-cyan-100 ml-6'
+                        : 'bg-slate-900 border border-slate-800 text-slate-200 mr-4'
+                    }`}
+                  >
+                    {turn.text}
+                  </div>
+                ))}
+              </div>
+            )}
+            <form onSubmit={handleAsk} className="flex items-center gap-2">
+              <input
+                type="text"
+                value={askText}
+                onChange={(e) => setAskText(e.target.value)}
+                disabled={asking}
+                placeholder="Ask anything (e.g. 'Eating Thai tonight — how do I adjust?')"
+                className="flex-1 px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white focus:border-cyan-400 outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!askText.trim() || asking}
+                className="p-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 cursor-pointer disabled:opacity-40"
+                aria-label="Ask coach"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 2: WOOLIES SHOPPING LIST ==================== */}
+      {subTab === 'shop' && (
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {([3, 7] as const).map((d) => (
+                <button
+                  key={d}
+                  disabled={generating}
+                  onClick={() => handleGeneratePlan(d)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    shoppingDays === d
+                      ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-400/40'
+                      : 'bg-slate-900 text-slate-400 border border-slate-800'
+                  }`}
+                >
+                  {d}-Day List
+                </button>
+              ))}
+            </div>
+            {plan && (
+              <button
+                onClick={handleCopyShoppingList}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                {copiedList ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedList ? 'Copied!' : 'Copy List'}
+              </button>
+            )}
+          </div>
+
+          {!plan || plan.shopping_list.length === 0 ? (
+            <div className="text-xs text-slate-400 py-3">
+              Tap <strong>Build Today</strong> (or <strong>3-Day / 7-Day List</strong>) to generate your aisle-grouped Woolworths shopping list.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {Array.from(shoppingByAisle.entries()).map(([aisle, items]) => (
+                <div key={aisle} className="p-3 rounded-xl bg-slate-900/75 border border-slate-800 space-y-1.5">
+                  <div className="text-[10px] font-mono-num uppercase tracking-wider text-cyan-300 font-bold">
+                    {aisle}
+                  </div>
+                  {items.map((it) => (
+                    <button
+                      key={it.id}
+                      onClick={() => handleToggleShoppingItem(it.id)}
+                      className="w-full text-left flex items-center justify-between gap-2 py-1 text-xs cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        {it.checked ? (
+                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        ) : (
+                          <Circle className="w-4 h-4 text-slate-500 shrink-0" />
+                        )}
+                        <span className={it.checked ? 'line-through text-slate-500' : 'text-slate-200'}>
+                          {it.item}
+                        </span>
+                      </span>
+                      <span className="font-mono-num text-[11px] text-slate-400 shrink-0">
+                        {it.quantity}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 3: USER PREFERENCES ==================== */}
+      {subTab === 'prefs' && (
+        <div className="space-y-3 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                Supermarket &amp; Region
+              </label>
+              <select
+                value={prefs.supermarket}
+                onChange={(e) => setPrefs({ ...prefs, supermarket: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+              >
+                <option value="Australia — Woolworths (Woolies)">Australia — Woolworths (Woolies)</option>
+                <option value="Australia — Coles">Australia — Coles</option>
+                <option value="Australia — Woolworths & Aldi">Australia — Woolworths &amp; Aldi</option>
+                <option value="Germany — REWE / Edeka">Germany — REWE / Edeka</option>
+                <option value="US — Whole Foods / Trader Joe's">US — Whole Foods / Trader Joe&apos;s</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                Meal Rhythm
+              </label>
+              <select
+                value={prefs.mealRhythm}
+                onChange={(e) => setPrefs({ ...prefs, mealRhythm: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+              >
+                <option value="2 meals + 1 protein shake">2 meals + 1 protein shake (IF friendly)</option>
+                <option value="3 meals">3 meals</option>
+                <option value="3 meals + 1 protein snack">3 meals + 1 protein snack</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                Cooking Effort
+              </label>
+              <select
+                value={prefs.cookingEffort}
+                onChange={(e) => setPrefs({ ...prefs, cookingEffort: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+              >
+                <option value="Minimal prep (under 10 min, assembly & microwave)">Minimal prep (&lt;10 min)</option>
+                <option value="Simple & fast (10–15 min max)">Simple &amp; fast (10–15 min)</option>
+                <option value="Normal home cooking (20–30 min dinner)">Normal home cooking</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                Usual Wake Time
+              </label>
+              <input
+                type="time"
+                value={prefs.wakeTime}
+                onChange={(e) => setPrefs({ ...prefs, wakeTime: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white font-mono-num"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+              Foods I Love / Staples
+            </label>
+            <textarea
+              rows={2}
+              value={prefs.likedFoods}
+              onChange={(e) => setPrefs({ ...prefs, likedFoods: e.target.value })}
+              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+            />
+          </div>
+
+          <div>
+            <label className="text-[10px] uppercase tracking-wider text-rose-300 block mb-1">
+              Foods I NEVER Eat / Dislikes / Allergies
+            </label>
+            <textarea
+              rows={2}
+              value={prefs.neverEat}
+              onChange={(e) => setPrefs({ ...prefs, neverEat: e.target.value })}
+              placeholder="e.g. cottage cheese, tuna, avocado, pork, shellfish, sweet potato…"
+              className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                Equipment
+              </label>
+              <input
+                type="text"
+                value={prefs.equipment}
+                onChange={(e) => setPrefs({ ...prefs, equipment: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+              />
+            </div>
+            <div>
+              <label className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
+                Preferred Workout Window
+              </label>
+              <input
+                type="text"
+                value={prefs.trainingWindow}
+                onChange={(e) => setPrefs({ ...prefs, trainingWindow: e.target.value })}
+                className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs text-white"
+              />
+            </div>
+          </div>
+
+          <div className="flex gap-2 pt-1">
+            <button
+              disabled={savingPrefs || generating}
+              onClick={() => handleSavePrefs(true)}
+              className="flex-1 py-2.5 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 text-slate-950 font-display font-bold text-xs cursor-pointer disabled:opacity-45"
+            >
+              {savingPrefs || generating ? 'Saving & Building Plan…' : 'Save & Rebuild Today’s Plan'}
+            </button>
+            <button
+              disabled={savingPrefs}
+              onClick={() => handleSavePrefs(false)}
+              className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 font-semibold cursor-pointer"
+            >
+              Save Only
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

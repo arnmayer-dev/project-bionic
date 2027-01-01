@@ -370,7 +370,13 @@ export function computeDailyReadiness(client: ClientDataset): DailyReadinessSumm
         ? 76
         : 55;
 
-  const score = Math.round(hrvScore * 0.30 + sleepScore * 0.38 + rhrScore * 0.17 + bpScore * 0.15);
+  let score = Math.round(hrvScore * 0.30 + sleepScore * 0.38 + rhrScore * 0.17 + bpScore * 0.15);
+  // Sleep debt guardrail: short sleep or very low deep sleep cannot report PRIME readiness
+  if (curSleep < 5.5) {
+    score = Math.min(score, 55);
+  } else if (curSleep < 6.3 || curDeep < 0.75) {
+    score = Math.min(score, 74);
+  }
   const tier: DailyReadinessSummary['tier'] = score >= 78 ? 'PRIME' : score >= 58 ? 'STEADY' : 'RECOVERY';
 
   const signals: ReadinessSignal[] = [

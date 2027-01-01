@@ -31,7 +31,7 @@ import {
 } from 'lucide-react';
 import { ClientDataset, Benchmark } from '../types/bionic';
 import { runPhysiologyEngine } from '../lib/physiologyEngine';
-import { BionicCoachCard } from './BionicCoachCard';
+import { AutopilotPlanCard } from './AutopilotPlanCard';
 import type { Session } from '@supabase/supabase-js';
 
 interface OverviewTabProps {
@@ -241,8 +241,8 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
         )}
       </div>
 
-      {/* AI BIONIC COACH (LAYER 2 — GEMINI ON ANONYMIZED TELEMETRY) */}
-      <BionicCoachCard
+      {/* PROJECT BIONIC AUTOPILOT: CONCRETE DAILY PLAN, WOOLIES SHOPPING LIST & MEAL LOGGER */}
+      <AutopilotPlanCard
         session={session}
         isLiveVault={!client.isDemo}
         benchmark={benchmark}
