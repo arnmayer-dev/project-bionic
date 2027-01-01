@@ -438,20 +438,20 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                 </button>
               </div>
 
-              {/* PRIMARY: BUILT-IN APPLE SHORTCUTS (KURZBEFEHLE) — €0, ZERO 3RD-PARTY APPS */}
+              {/* PRIMARY: NATIVE iOS APPLE HEALTHKIT AUTO-SYNC */}
               <div className="p-4 rounded-2xl bg-slate-950/85 border border-cyan-500/35 space-y-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-sm font-display font-bold text-white flex items-center gap-2">
                     <Smartphone className="w-4 h-4 text-cyan-400" />
-                    Apple Kurzbefehle (Shortcuts) Auto-Sync
+                    Apple Health Auto-Sync (iOS App)
                   </h3>
                   <span className="text-[10px] font-mono-num px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                    {lastIngestedAt ? 'LIVE SYNCED' : '€0 · NO 3RD-PARTY APP'}
+                    {lastIngestedAt ? 'LIVE SYNCED' : 'NATIVE HEALTHKIT'}
                   </span>
                 </div>
 
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Uses Apple&apos;s built-in <strong className="text-cyan-300">Kurzbefehle</strong> app to send your Withings &amp; Apple Health metrics straight to your private Supabase Vault via an encrypted <code className="text-slate-200">x-bionic-key</code> header — zero paid apps, zero third-party access.
+                  Your native <strong className="text-cyan-300">Project Bionic iOS app</strong> reads Withings, Garmin, Apple Watch, BP, sleep, steps &amp; workouts directly from Apple Health in the background and uploads them using your private <code className="text-slate-200">x-bionic-key</code>.
                 </p>
 
                 {/* Clean Endpoint URL */}
@@ -512,15 +512,12 @@ export const PrivateVaultModal: React.FC<PrivateVaultModalProps> = ({
                   </div>
                 </div>
 
-                {/* German Kurzbefehle Recipe */}
+                {/* Native iOS Setup Steps */}
                 <div className="p-3 rounded-xl bg-slate-900/70 border border-slate-800 text-[11px] text-slate-300 space-y-1.5 leading-relaxed">
-                  <div className="font-semibold text-white">2-Minuten Kurzbefehl auf dem iPhone (DE):</div>
-                  <div>1. Öffne <strong>Kurzbefehle</strong> → <strong>+</strong> (Neuer Kurzbefehl: „Bionic Sync“).</div>
-                  <div>2. Füge <strong>Gesundheitsbeispiele suchen</strong> hinzu für: <strong>Gewicht</strong> (Limit 1, Neuestes zuerst), <strong>Körperfettanteil</strong> (Limit 1), <strong>Magermasse</strong> (Limit 1), <strong>Schritte</strong> (Heute), <strong>Schlaf</strong> (Letzter Tag).</div>
-                  <div>3. Füge <strong>Inhalte von URL abrufen</strong> hinzu → Endpoint URL oben → Methode: <strong>POST</strong>.</div>
-                  <div>4. <strong>Header</strong>: Schlüssel <code className="text-cyan-300">x-bionic-key</code> → Wert = dein Key oben.</div>
-                  <div>5. <strong>Anfragetext: JSON</strong> → Felder: <code className="text-emerald-300">weight_kg</code>, <code className="text-emerald-300">body_fat_pct</code>, <code className="text-emerald-300">lean_mass_kg</code>, <code className="text-emerald-300">sleep_hours</code>, <code className="text-emerald-300">steps</code> (deutsche Kommas wie 89,4 werden automatisch erkannt!).</div>
-                  <div>6. Unter <strong>Automation → + → Tageszeit (08:30) → Sofort ausführen</strong> aktivieren. Fertig!</div>
+                  <div className="font-semibold text-white">Connect in the Project Bionic iOS App (once):</div>
+                  <div>1. Tap <strong>Copy Key</strong> above to copy your secret <code className="text-emerald-300">x-bionic-key</code>.</div>
+                  <div>2. Close this popup and tap the top-left <strong>Sync Status</strong> pill (or sliders icon).</div>
+                  <div>3. Paste the key into <strong>Private Vault Key</strong> → tap <strong>Test Key</strong> → grant Apple Health read permissions.</div>
                 </div>
 
                 {lastIngestedAt && (

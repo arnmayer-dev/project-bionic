@@ -12,7 +12,7 @@ async function fetchAllPages<T = any>(
   table: string,
   userId: string,
   orderCol: string,
-  maxRows = 3000
+  maxRows = 50000
 ): Promise<T[]> {
   const pageSize = 1000;
   const out: T[] = [];
@@ -88,10 +88,10 @@ export async function loadLiveVaultClient(
 ): Promise<ClientDataset | null> {
   const [profRes, meas, sleeps, acts, works] = await Promise.all([
     supabase.from('bionic_profiles').select('*').eq('user_id', userId).maybeSingle(),
-    fetchAllPages('withings_measurements', userId, 'measured_at', 3000),
-    fetchAllPages('withings_sleep', userId, 'started_at', 2000),
-    fetchAllPages('withings_daily_activity', userId, 'activity_date', 3500),
-    fetchAllPages('withings_workouts', userId, 'started_at', 500),
+    fetchAllPages('withings_measurements', userId, 'measured_at'),
+    fetchAllPages('withings_sleep', userId, 'started_at'),
+    fetchAllPages('withings_daily_activity', userId, 'activity_date'),
+    fetchAllPages('withings_workouts', userId, 'started_at'),
   ]);
 
   const prof = profRes.data;
