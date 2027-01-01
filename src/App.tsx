@@ -32,6 +32,24 @@ import { ClientRosterModal } from './components/ClientRosterModal';
 import { PhysiquePickerModal } from './components/PhysiquePickerModal';
 import { PrivateVaultModal } from './components/PrivateVaultModal';
 
+declare global {
+  interface Window {
+    webkit?: {
+      messageHandlers?: {
+        bionicBridge?: {
+          postMessage: (msg: Record<string, unknown>) => void;
+        };
+      };
+    };
+    __bionicApp?: {
+      openRoster: () => void;
+      openPresets: () => void;
+      openVault: () => void;
+      refreshVault: () => void;
+    };
+  }
+}
+
 type TabId = 'overview' | 'body' | 'sleep' | 'cardio' | 'protocol';
 
 const NAV_ITEMS: Array<{
@@ -54,6 +72,13 @@ export default function App() {
   const [rosterOpen, setRosterOpen] = useState(false);
   const [physiqueModalOpen, setPhysiqueModalOpen] = useState(false);
   const [vaultOpen, setVaultOpen] = useState(false);
+
+  // Detect native iPhone app wrapper (?ios=1 or WKWebView bridge) to render compact mobile header
+  const isIosAppMode = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('ios') === '1' || Boolean(window.webkit?.messageHandlers?.bionicBridge);
+  }, []);
 
   // Supabase Private Vault Auth + Live Withings Client
   const [session, setSession] = useState<Session | null>(null);
@@ -206,10 +231,49 @@ export default function App() {
 
   const isQuickPreset = QUICK_PRESETS.includes(benchmarkId);
 
+  // Expose native iOS bridge hooks and push live client metadata to the iOS top bar
+  useEffect(() => {
+    window.__bionicApp = {
+      openRoster: () => setRosterOpen(true),
+      openPresets: () => setPhysiqueModalOpen(true),
+      openVault: () => setVaultOpen(true),
+      refreshVault: () => {
+        if (session) {
+          refreshVaultData(session);
+        } else {
+          window.location.reload();
+        }
+      },
+    };
+    return () => {
+      delete window.__bionicApp;
+    };
+  }, [session, refreshVaultData]);
+
+  useEffect(() => {
+    window.webkit?.messageHandlers?.bionicBridge?.postMessage({
+      type: 'clientState',
+      name: activeClient.profile.name,
+      age: activeClient.profile.age,
+      gender: activeClient.profile.gender ? activeClient.profile.gender[0].toUpperCase() : '',
+      heightM: activeClient.profile.heightM,
+      benchmarkName: activeBenchmark.shortName,
+      isVaultUnlocked: Boolean(session),
+    });
+  }, [
+    activeClient.profile.name,
+    activeClient.profile.age,
+    activeClient.profile.gender,
+    activeClient.profile.heightM,
+    activeBenchmark.shortName,
+    session,
+  ]);
+
   return (
     <div className="min-h-screen flex flex-col">
       {/* TOP TELEMETRY COMMAND BAR */}
       <header className="sticky top-0 z-30 border-b border-slate-800/80 bg-[#06090F]/90 backdrop-blur-xl">
+        {!isIosAppMode && (
         <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
           {/* Brand + Client Switcher + Private Vault Button */}
           <div className="flex flex-wrap items-center gap-2.5">
@@ -312,9 +376,10 @@ export default function App() {
             </div>
           </div>
         </div>
+        )}
 
         {/* NAVIGATION TABS */}
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 flex items-center gap-1 overflow-x-auto pb-0">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 flex items-center gap-1 overflow-x-auto pb-0">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -337,7 +402,7 @@ export default function App() {
       </header>
 
       {/* MAIN CONTENT CANVAS */}
-      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-6">
+      <main className={`flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 ${isIosAppMode ? 'py-3.5' : 'py-6'}`}>
         {activeTab === 'overview' && (
           <OverviewTab
             client={activeClient}
