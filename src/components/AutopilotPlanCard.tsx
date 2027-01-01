@@ -21,6 +21,8 @@ import {
   AlertCircle,
   Plus,
   X,
+  Star,
+  ScanBarcode,
 } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase, SUPABASE_URL } from '../lib/supabase';
@@ -108,7 +110,34 @@ interface NutritionLogRow {
   protein_g: number;
   carbs_g: number;
   fat_g: number;
+  fiber_g?: number;
   plan_meal_id: string | null;
+  is_staple?: boolean;
+}
+
+interface StapleItem {
+  id: string;
+  title: string;
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+}
+
+interface BarcodeProduct {
+  source: 'open_food_facts' | 'nutrition_label';
+  barcode: string | null;
+  title: string;
+  servingGrams: number;
+  servingLabel: string;
+  per100g: {
+    calories: number;
+    protein_g: number;
+    carbs_g: number;
+    fat_g: number;
+    fiber_g: number;
+  };
 }
 
 interface FoodEstimate {
@@ -128,6 +157,7 @@ interface AutopilotPlanCardProps {
   benchmark: Benchmark;
   coachSummary: AnonymizedCoachSummary;
   onOpenVault: () => void;
+  onNutritionChanged?: () => void;
 }
 
 function getLocalTodayYmd(): string {
@@ -161,10 +191,12 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
   benchmark,
   coachSummary,
   onOpenVault,
+  onNutritionChanged,
 }) => {
   const [subTab, setSubTab] = useState<'today' | 'shop' | 'prefs'>('today');
   const [plan, setPlan] = useState<DailyPlanRow | null>(null);
   const [logs, setLogs] = useState<NutritionLogRow[]>([]);
+  const [staples, setStaples] = useState<StapleItem[]>([]);
   const [prefs, setPrefs] = useState<CoachPreferences>(DEFAULT_PREFS);
   const [shoppingDays, setShoppingDays] = useState<3 | 7>(3);
 
@@ -176,15 +208,24 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
   const [copiedErr, setCopiedErr] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Off-plan meal scanner (Photo or Quick Text)
+  // Off-plan meal scanner (Photo/Text OR Woolies Barcode)
   const [offPlanOpen, setOffPlanOpen] = useState(false);
+  const [offPlanMode, setOffPlanMode] = useState<'photo' | 'barcode'>('photo');
   const [foodText, setFoodText] = useState('');
   const [photoPreview, setPhotoPreview] = useState<string | null>(null);
   const [photoPayload, setPhotoPayload] = useState<{ base64: string; mimeType: string } | null>(null);
   const [estimatingFood, setEstimatingFood] = useState(false);
   const [foodEstimate, setFoodEstimate] = useState<FoodEstimate | null>(null);
   const [portionMult, setPortionMult] = useState<number>(1);
+  const [saveAsStaple, setSaveAsStaple] = useState<boolean>(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Barcode scanner state (Open Food Facts + label fallback)
+  const [barcodeInput, setBarcodeInput] = useState('');
+  const [barcodeLoading, setBarcodeLoading] = useState(false);
+  const [barcodeProduct, setBarcodeProduct] = useState<BarcodeProduct | null>(null);
+  const [barcodeGrams, setBarcodeGrams] = useState<number>(100);
+  const barcodeFileRef = useRef<HTMLInputElement | null>(null);
 
   // Plain-English Ask Coach
   const [askText, setAskText] = useState('');
@@ -201,7 +242,7 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
     }
     setLoading(true);
     try {
-      const [profRes, planRes, logsRes] = await Promise.all([
+      const [profRes, planRes, logsRes, staplesRes] = await Promise.all([
         supabase
           .from('bionic_profiles')
           .select('coach_preferences')
@@ -221,6 +262,13 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
           .eq('user_id', session.user.id)
           .eq('log_date', todayYmd)
           .order('logged_at', { ascending: true }),
+        supabase
+          .from('bionic_nutrition_logs')
+          .select('id, title, calories, protein_g, carbs_g, fat_g, fiber_g')
+          .eq('user_id', session.user.id)
+          .eq('is_staple', true)
+          .order('logged_at', { ascending: false })
+          .limit(30),
       ]);
 
       if (profRes.data?.coach_preferences && typeof profRes.data.coach_preferences === 'object') {
@@ -234,6 +282,24 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
         setPlan(null);
       }
       setLogs((logsRes.data as NutritionLogRow[]) ?? []);
+
+      // Deduplicate 1-tap staples by title (most recent macros win)
+      const uniqueStaples = new Map<string, StapleItem>();
+      for (const s of (staplesRes.data as StapleItem[]) ?? []) {
+        const key = s.title.trim().toLowerCase();
+        if (!uniqueStaples.has(key)) {
+          uniqueStaples.set(key, {
+            id: s.id,
+            title: s.title,
+            calories: Number(s.calories || 0),
+            protein_g: Number(s.protein_g || 0),
+            carbs_g: Number(s.carbs_g || 0),
+            fat_g: Number(s.fat_g || 0),
+            fiber_g: Number(s.fiber_g || 0),
+          });
+        }
+      }
+      setStaples(Array.from(uniqueStaples.values()).slice(0, 12));
     } finally {
       setLoading(false);
     }
@@ -297,6 +363,7 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
     if (existing) {
       setLogs((prev) => prev.filter((l) => l.id !== existing.id));
       await supabase.from('bionic_nutrition_logs').delete().eq('id', existing.id);
+      onNutritionChanged?.();
     } else {
       const insertRow = {
         user_id: session.user.id,
@@ -318,6 +385,7 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
         .single();
       if (!error && data) {
         setLogs((prev) => [...prev, data as NutritionLogRow]);
+        onNutritionChanged?.();
       }
     }
   };
@@ -455,18 +523,161 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
 
   const handleConfirmLogFood = async () => {
     if (!session?.user || !foodEstimate) return;
+    const title = portionMult === 1 ? foodEstimate.title : `${foodEstimate.title} (${portionMult}×)`;
     const insertRow = {
       user_id: session.user.id,
       log_date: todayYmd,
       meal_slot: 'offplan',
       source: photoPayload ? 'photo' : 'text',
-      title: portionMult === 1 ? foodEstimate.title : `${foodEstimate.title} (${portionMult}×)`,
+      title,
       items: foodEstimate.items,
       calories: Math.round(foodEstimate.calories * portionMult),
       protein_g: Number((foodEstimate.protein_g * portionMult).toFixed(1)),
       carbs_g: Number((foodEstimate.carbs_g * portionMult).toFixed(1)),
       fat_g: Number((foodEstimate.fat_g * portionMult).toFixed(1)),
       fiber_g: Number((foodEstimate.fiber_g * portionMult).toFixed(1)),
+      is_staple: saveAsStaple,
+    };
+    const { data } = await supabase
+      .from('bionic_nutrition_logs')
+      .insert(insertRow)
+      .select('*')
+      .single();
+    if (data) {
+      const row = data as NutritionLogRow;
+      setLogs((prev) => [...prev, row]);
+      if (saveAsStaple) {
+        setStaples((prev) => [
+          {
+            id: row.id,
+            title: row.title,
+            calories: row.calories,
+            protein_g: row.protein_g,
+            carbs_g: row.carbs_g,
+            fat_g: row.fat_g,
+            fiber_g: row.fiber_g ?? 0,
+          },
+          ...prev.filter((s) => s.title.toLowerCase() !== row.title.toLowerCase()),
+        ]);
+      }
+      onNutritionChanged?.();
+    }
+    setFoodText('');
+    setPhotoPreview(null);
+    setPhotoPayload(null);
+    setFoodEstimate(null);
+    setSaveAsStaple(false);
+    setOffPlanOpen(false);
+  };
+
+  const handleBarcodeLookup = async (opts: { barcode?: string; image?: { base64: string; mimeType: string } }) => {
+    if (!session?.access_token) return;
+    setBarcodeLoading(true);
+    setErrorMsg(null);
+    setBarcodeProduct(null);
+    try {
+      const resp = await fetch(`${SUPABASE_URL}/functions/v1/bionic-coach`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mode: 'barcode_lookup',
+          barcode: opts.barcode,
+          imageBase64: opts.image?.base64,
+          imageMimeType: opts.image?.mimeType,
+        }),
+      });
+      const json = await resp.json();
+      if (!resp.ok || !json.ok || !json.product) {
+        throw new Error(json?.detail || json?.error || `HTTP ${resp.status}`);
+      }
+      const prod = json.product as BarcodeProduct;
+      setBarcodeProduct(prod);
+      setBarcodeGrams(prod.servingGrams || 100);
+    } catch (err: any) {
+      setErrorMsg(String(err?.message ?? err));
+    } finally {
+      setBarcodeLoading(false);
+    }
+  };
+
+  const handleBarcodePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const resized = await resizeImageToBase64(file, 1100);
+      await handleBarcodeLookup({ image: resized });
+    } catch (err: any) {
+      setErrorMsg(String(err?.message ?? err));
+    }
+  };
+
+  const handleConfirmBarcodeLog = async () => {
+    if (!session?.user || !barcodeProduct) return;
+    const scale = Math.max(1, barcodeGrams) / 100;
+    const title = `${barcodeProduct.title} (${barcodeGrams}g)`;
+    const insertRow = {
+      user_id: session.user.id,
+      log_date: todayYmd,
+      meal_slot: 'offplan',
+      source: 'barcode',
+      title,
+      items: [{ name: barcodeProduct.title, portion: `${barcodeGrams}g`, barcode: barcodeProduct.barcode }],
+      calories: Math.round(barcodeProduct.per100g.calories * scale),
+      protein_g: Number((barcodeProduct.per100g.protein_g * scale).toFixed(1)),
+      carbs_g: Number((barcodeProduct.per100g.carbs_g * scale).toFixed(1)),
+      fat_g: Number((barcodeProduct.per100g.fat_g * scale).toFixed(1)),
+      fiber_g: Number((barcodeProduct.per100g.fiber_g * scale).toFixed(1)),
+      is_staple: saveAsStaple,
+    };
+    const { data } = await supabase
+      .from('bionic_nutrition_logs')
+      .insert(insertRow)
+      .select('*')
+      .single();
+    if (data) {
+      const row = data as NutritionLogRow;
+      setLogs((prev) => [...prev, row]);
+      if (saveAsStaple) {
+        setStaples((prev) => [
+          {
+            id: row.id,
+            title: row.title,
+            calories: row.calories,
+            protein_g: row.protein_g,
+            carbs_g: row.carbs_g,
+            fat_g: row.fat_g,
+            fiber_g: row.fiber_g ?? 0,
+          },
+          ...prev.filter((s) => s.title.toLowerCase() !== row.title.toLowerCase()),
+        ]);
+      }
+      onNutritionChanged?.();
+    }
+    setBarcodeProduct(null);
+    setBarcodeInput('');
+    setSaveAsStaple(false);
+    setOffPlanOpen(false);
+  };
+
+  const handleQuickLogStaple = async (staple: StapleItem) => {
+    if (!session?.user) return;
+    const insertRow = {
+      user_id: session.user.id,
+      log_date: todayYmd,
+      meal_slot: 'offplan',
+      source: 'staple',
+      title: staple.title,
+      items: [],
+      calories: staple.calories,
+      protein_g: staple.protein_g,
+      carbs_g: staple.carbs_g,
+      fat_g: staple.fat_g,
+      fiber_g: staple.fiber_g,
+      is_staple: true,
     };
     const { data } = await supabase
       .from('bionic_nutrition_logs')
@@ -475,17 +686,49 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
       .single();
     if (data) {
       setLogs((prev) => [...prev, data as NutritionLogRow]);
+      onNutritionChanged?.();
     }
-    setFoodText('');
-    setPhotoPreview(null);
-    setPhotoPayload(null);
-    setFoodEstimate(null);
-    setOffPlanOpen(false);
+  };
+
+  const handleToggleStapleOnLog = async (log: NutritionLogRow) => {
+    const nextVal = !log.is_staple;
+    setLogs((prev) => prev.map((l) => (l.id === log.id ? { ...l, is_staple: nextVal } : l)));
+    await supabase.from('bionic_nutrition_logs').update({ is_staple: nextVal }).eq('id', log.id);
+    if (nextVal) {
+      setStaples((prev) => [
+        {
+          id: log.id,
+          title: log.title,
+          calories: log.calories,
+          protein_g: log.protein_g,
+          carbs_g: log.carbs_g,
+          fat_g: log.fat_g,
+          fiber_g: log.fiber_g ?? 0,
+        },
+        ...prev.filter((s) => s.title.toLowerCase() !== log.title.toLowerCase()),
+      ]);
+    } else {
+      setStaples((prev) => prev.filter((s) => s.title.toLowerCase() !== log.title.toLowerCase()));
+    }
+  };
+
+  const handleRemoveStaple = async (staple: StapleItem) => {
+    if (!session?.user) return;
+    setStaples((prev) => prev.filter((s) => s.title.toLowerCase() !== staple.title.toLowerCase()));
+    setLogs((prev) =>
+      prev.map((l) => (l.title.toLowerCase() === staple.title.toLowerCase() ? { ...l, is_staple: false } : l))
+    );
+    await supabase
+      .from('bionic_nutrition_logs')
+      .update({ is_staple: false })
+      .eq('user_id', session.user.id)
+      .eq('title', staple.title);
   };
 
   const handleDeleteLog = async (id: string) => {
     setLogs((prev) => prev.filter((l) => l.id !== id));
     await supabase.from('bionic_nutrition_logs').delete().eq('id', id);
+    onNutritionChanged?.();
   };
 
   const handleAsk = async (e: React.FormEvent) => {
@@ -719,17 +962,69 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
                   </button>
                 </div>
 
-                {/* Off-Plan Photo / Quick Text Scanner Drawer */}
+                {/* 1-Tap Favorite Staples Bar */}
+                {staples.length > 0 && (
+                  <div className="space-y-1.5">
+                    <div className="text-[10px] font-mono-num uppercase tracking-wider text-amber-300/90 flex items-center gap-1">
+                      <Star className="w-3 h-3 fill-amber-300 text-amber-300" /> 1-Tap Staples
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {staples.map((st) => (
+                        <div
+                          key={st.id}
+                          className="inline-flex items-center rounded-lg bg-slate-900 border border-amber-500/25 overflow-hidden"
+                        >
+                          <button
+                            onClick={() => handleQuickLogStaple(st)}
+                            className="px-2.5 py-1 text-[11px] text-slate-200 hover:bg-amber-500/15 transition cursor-pointer flex items-center gap-1.5"
+                            title="Tap to log now"
+                          >
+                            <Plus className="w-3 h-3 text-amber-300" />
+                            <span>{st.title}</span>
+                            <span className="font-mono-num text-[10px] text-slate-400">
+                              {st.calories}·{Math.round(st.protein_g)}g
+                            </span>
+                          </button>
+                          <button
+                            onClick={() => handleRemoveStaple(st)}
+                            className="px-1.5 py-1 text-slate-500 hover:text-rose-300 cursor-pointer"
+                            aria-label="Remove staple"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Off-Plan Photo / Quick Text / Barcode Scanner Drawer */}
                 {offPlanOpen && (
                   <div className="p-3.5 rounded-xl bg-slate-950/90 border border-cyan-400/40 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-white">
-                        Log Off-Plan Meal (Photo or Quick Description)
-                      </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[11px]">
+                        <button
+                          onClick={() => setOffPlanMode('photo')}
+                          className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 cursor-pointer ${
+                            offPlanMode === 'photo' ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400'
+                          }`}
+                        >
+                          <Camera className="w-3 h-3" /> Photo / Text
+                        </button>
+                        <button
+                          onClick={() => setOffPlanMode('barcode')}
+                          className={`px-2.5 py-1 rounded-md font-semibold flex items-center gap-1 cursor-pointer ${
+                            offPlanMode === 'barcode' ? 'bg-cyan-500/20 text-cyan-200' : 'text-slate-400'
+                          }`}
+                        >
+                          <ScanBarcode className="w-3 h-3" /> Woolies Barcode
+                        </button>
+                      </div>
                       <button
                         onClick={() => {
                           setOffPlanOpen(false);
                           setFoodEstimate(null);
+                          setBarcodeProduct(null);
                         }}
                         className="text-slate-400 hover:text-white cursor-pointer"
                       >
@@ -737,97 +1032,223 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
                       </button>
                     </div>
 
-                    <div className="flex gap-2">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        onChange={handlePhotoSelected}
-                        className="hidden"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-cyan-300 font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
-                      >
-                        <Camera className="w-3.5 h-3.5" /> Photo
-                      </button>
-                      <input
-                        type="text"
-                        value={foodText}
-                        onChange={(e) => setFoodText(e.target.value)}
-                        placeholder="e.g. Flat white + 2 eggs on sourdough"
-                        className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:border-cyan-400 outline-none"
-                      />
-                    </div>
-
-                    {photoPreview && (
-                      <div className="flex items-center gap-2.5">
-                        <img
-                          src={photoPreview}
-                          alt="Meal preview"
-                          className="w-16 h-16 rounded-lg object-cover border border-slate-700"
-                        />
-                        <button
-                          onClick={() => {
-                            setPhotoPreview(null);
-                            setPhotoPayload(null);
-                          }}
-                          className="text-[11px] text-rose-300 hover:underline cursor-pointer"
-                        >
-                          Remove photo
-                        </button>
-                      </div>
-                    )}
-
-                    {!foodEstimate ? (
-                      <button
-                        disabled={estimatingFood || (!foodText.trim() && !photoPayload)}
-                        onClick={handleEstimateFood}
-                        className="w-full py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs font-semibold text-cyan-200 cursor-pointer disabled:opacity-40"
-                      >
-                        {estimatingFood ? 'Estimating calories & protein…' : 'Estimate Macros'}
-                      </button>
-                    ) : (
-                      <div className="p-3 rounded-xl bg-slate-900 border border-emerald-500/30 space-y-2.5">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-white">{foodEstimate.title}</span>
-                          <span className="text-xs font-mono-num font-bold text-emerald-300">
-                            {Math.round(foodEstimate.calories * portionMult)} kcal ·{' '}
-                            {Math.round(foodEstimate.protein_g * portionMult)}g P
-                          </span>
+                    {offPlanMode === 'photo' ? (
+                      <>
+                        <div className="flex gap-2">
+                          <input
+                            ref={fileInputRef}
+                            type="file"
+                            accept="image/*"
+                            capture="environment"
+                            onChange={handlePhotoSelected}
+                            className="hidden"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs text-cyan-300 font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+                          >
+                            <Camera className="w-3.5 h-3.5" /> Photo
+                          </button>
+                          <input
+                            type="text"
+                            value={foodText}
+                            onChange={(e) => setFoodText(e.target.value)}
+                            placeholder="e.g. Flat white + 2 eggs on sourdough"
+                            className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-white focus:border-cyan-400 outline-none"
+                          />
                         </div>
-                        <ul className="text-[11px] text-slate-400 space-y-0.5">
-                          {foodEstimate.items.map((it, i) => (
-                            <li key={i}>
-                              • {it.name} ({it.portion}) — {Math.round(it.calories * portionMult)} kcal, {Math.round(it.protein_g * portionMult)}g P
-                            </li>
-                          ))}
-                        </ul>
-                        <div className="text-[11px] text-cyan-200">{foodEstimate.coaching_tip}</div>
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[10px] text-slate-400 mr-1">Portion:</span>
-                          {[0.5, 0.75, 1, 1.25, 1.5].map((m) => (
+
+                        {photoPreview && (
+                          <div className="flex items-center gap-2.5">
+                            <img
+                              src={photoPreview}
+                              alt="Meal preview"
+                              className="w-16 h-16 rounded-lg object-cover border border-slate-700"
+                            />
                             <button
-                              key={m}
-                              onClick={() => setPortionMult(m)}
-                              className={`px-2 py-1 rounded-lg text-[11px] font-mono-num cursor-pointer ${
-                                portionMult === m
-                                  ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/40'
-                                  : 'bg-slate-800 text-slate-400'
-                              }`}
+                              onClick={() => {
+                                setPhotoPreview(null);
+                                setPhotoPayload(null);
+                              }}
+                              className="text-[11px] text-rose-300 hover:underline cursor-pointer"
                             >
-                              {m}×
+                              Remove photo
                             </button>
-                          ))}
+                          </div>
+                        )}
+
+                        {!foodEstimate ? (
+                          <button
+                            disabled={estimatingFood || (!foodText.trim() && !photoPayload)}
+                            onClick={handleEstimateFood}
+                            className="w-full py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs font-semibold text-cyan-200 cursor-pointer disabled:opacity-40"
+                          >
+                            {estimatingFood ? 'Estimating calories & protein…' : 'Estimate Macros'}
+                          </button>
+                        ) : (
+                          <div className="p-3 rounded-xl bg-slate-900 border border-emerald-500/30 space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-white">{foodEstimate.title}</span>
+                              <span className="text-xs font-mono-num font-bold text-emerald-300">
+                                {Math.round(foodEstimate.calories * portionMult)} kcal ·{' '}
+                                {Math.round(foodEstimate.protein_g * portionMult)}g P
+                              </span>
+                            </div>
+                            <ul className="text-[11px] text-slate-400 space-y-0.5">
+                              {foodEstimate.items.map((it, i) => (
+                                <li key={i}>
+                                  • {it.name} ({it.portion}) — {Math.round(it.calories * portionMult)} kcal, {Math.round(it.protein_g * portionMult)}g P
+                                </li>
+                              ))}
+                            </ul>
+                            <div className="text-[11px] text-cyan-200">{foodEstimate.coaching_tip}</div>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[10px] text-slate-400 mr-1">Portion:</span>
+                                {[0.5, 0.75, 1, 1.25, 1.5].map((m) => (
+                                  <button
+                                    key={m}
+                                    onClick={() => setPortionMult(m)}
+                                    className={`px-2 py-1 rounded-lg text-[11px] font-mono-num cursor-pointer ${
+                                      portionMult === m
+                                        ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/40'
+                                        : 'bg-slate-800 text-slate-400'
+                                    }`}
+                                  >
+                                    {m}×
+                                  </button>
+                                ))}
+                              </div>
+                              <label className="flex items-center gap-1.5 text-[11px] text-amber-200 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={saveAsStaple}
+                                  onChange={(e) => setSaveAsStaple(e.target.checked)}
+                                  className="accent-amber-400"
+                                />
+                                Save as 1-tap Staple
+                              </label>
+                            </div>
+                            <button
+                              onClick={handleConfirmLogFood}
+                              className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display font-bold text-xs cursor-pointer"
+                            >
+                              Log Meal
+                            </button>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      /* WOOLIES BARCODE / NUTRITION PANEL MODE */
+                      <div className="space-y-2.5">
+                        <input
+                          ref={barcodeFileRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={handleBarcodePhotoSelected}
+                          className="hidden"
+                        />
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            disabled={barcodeLoading}
+                            onClick={() => barcodeFileRef.current?.click()}
+                            className="px-3 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs text-cyan-200 font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-45"
+                          >
+                            <ScanBarcode className="w-3.5 h-3.5" /> Snap Barcode / Label
+                          </button>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={barcodeInput}
+                            onChange={(e) => setBarcodeInput(e.target.value)}
+                            placeholder="Or type EAN digits…"
+                            className="flex-1 px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono-num text-white focus:border-cyan-400 outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={barcodeLoading || barcodeInput.replace(/\D/g, '').length < 8}
+                            onClick={() => handleBarcodeLookup({ barcode: barcodeInput })}
+                            className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs text-white font-semibold cursor-pointer disabled:opacity-40"
+                          >
+                            Look Up
+                          </button>
                         </div>
-                        <button
-                          onClick={handleConfirmLogFood}
-                          className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display font-bold text-xs cursor-pointer"
-                        >
-                          Log Meal
-                        </button>
+
+                        {barcodeLoading && (
+                          <div className="text-xs text-cyan-300">Looking up exact label macros in Open Food Facts…</div>
+                        )}
+
+                        {barcodeProduct && (
+                          <div className="p-3 rounded-xl bg-slate-900 border border-emerald-500/35 space-y-2.5">
+                            <div className="flex items-start justify-between gap-2">
+                              <div>
+                                <div className="text-xs font-bold text-white">{barcodeProduct.title}</div>
+                                <div className="text-[10px] font-mono-num text-slate-400 mt-0.5">
+                                  {barcodeProduct.source === 'open_food_facts'
+                                    ? `Open Food Facts · ${barcodeProduct.barcode}`
+                                    : 'Exact Nutrition Panel'}
+                                  {' · '}per 100g: {barcodeProduct.per100g.calories} kcal, {barcodeProduct.per100g.protein_g}g P
+                                </div>
+                              </div>
+                              <div className="text-right shrink-0">
+                                <div className="text-xs font-mono-num font-bold text-emerald-300">
+                                  {Math.round((barcodeProduct.per100g.calories * barcodeGrams) / 100)} kcal
+                                </div>
+                                <div className="text-[11px] font-mono-num text-cyan-300">
+                                  {((barcodeProduct.per100g.protein_g * barcodeGrams) / 100).toFixed(1)}g P
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {[barcodeProduct.servingGrams, 100, 150, 200]
+                                  .filter((v, idx, arr) => v > 0 && arr.indexOf(v) === idx)
+                                  .map((g) => (
+                                    <button
+                                      key={g}
+                                      onClick={() => setBarcodeGrams(g)}
+                                      className={`px-2 py-1 rounded-lg text-[11px] font-mono-num cursor-pointer ${
+                                        barcodeGrams === g
+                                          ? 'bg-cyan-500/25 text-cyan-200 border border-cyan-400/40'
+                                          : 'bg-slate-800 text-slate-400'
+                                      }`}
+                                    >
+                                      {g}g
+                                    </button>
+                                  ))}
+                                <input
+                                  type="number"
+                                  min={5}
+                                  max={2000}
+                                  value={barcodeGrams}
+                                  onChange={(e) => setBarcodeGrams(Math.max(1, Number(e.target.value) || 0))}
+                                  className="w-16 px-2 py-1 rounded-lg bg-slate-950 border border-slate-700 text-[11px] font-mono-num text-white"
+                                />
+                                <span className="text-[10px] text-slate-400">g</span>
+                              </div>
+                              <label className="flex items-center gap-1.5 text-[11px] text-amber-200 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={saveAsStaple}
+                                  onChange={(e) => setSaveAsStaple(e.target.checked)}
+                                  className="accent-amber-400"
+                                />
+                                Save Staple
+                              </label>
+                            </div>
+
+                            <button
+                              onClick={handleConfirmBarcodeLog}
+                              className="w-full py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-display font-bold text-xs cursor-pointer"
+                            >
+                              Log {barcodeGrams}g
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -922,13 +1343,27 @@ export const AutopilotPlanCard: React.FC<AutopilotPlanCardProps> = ({
                             {l.calories} kcal · {l.protein_g}g P
                           </span>
                         </div>
-                        <button
-                          onClick={() => handleDeleteLog(l.id)}
-                          className="text-slate-500 hover:text-rose-400 cursor-pointer"
-                          aria-label="Delete log"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            onClick={() => handleToggleStapleOnLog(l)}
+                            className="text-slate-500 hover:text-amber-300 cursor-pointer"
+                            aria-label="Toggle 1-tap staple"
+                            title={l.is_staple ? 'Saved as 1-tap staple' : 'Save as 1-tap staple'}
+                          >
+                            <Star
+                              className={`w-3.5 h-3.5 ${
+                                l.is_staple ? 'fill-amber-300 text-amber-300' : ''
+                              }`}
+                            />
+                          </button>
+                          <button
+                            onClick={() => handleDeleteLog(l.id)}
+                            className="text-slate-500 hover:text-rose-400 cursor-pointer"
+                            aria-label="Delete log"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                   </div>

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useCallback } from 'react';
 import {
   ResponsiveContainer,
   ComposedChart,
@@ -30,8 +30,9 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { ClientDataset, Benchmark } from '../types/bionic';
-import { runPhysiologyEngine } from '../lib/physiologyEngine';
+import { runPhysiologyEngine, type DailyNutritionPoint } from '../lib/physiologyEngine';
 import { AutopilotPlanCard } from './AutopilotPlanCard';
+import { supabase } from '../lib/supabase';
 import type { Session } from '@supabase/supabase-js';
 
 interface OverviewTabProps {
@@ -54,13 +55,45 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
   latestOverride,
 }) => {
   const [range, setRange] = useState<'1Y' | '2Y' | 'ALL'>('1Y');
+  const [dailyNutrition, setDailyNutrition] = useState<DailyNutritionPoint[]>([]);
+
+  const loadNutritionHistory = useCallback(async () => {
+    if (!session?.user || client.isDemo) {
+      setDailyNutrition([]);
+      return;
+    }
+    const cutoff = new Date(Date.now() - 35 * 86400 * 1000).toISOString().slice(0, 10);
+    const { data } = await supabase
+      .from('bionic_nutrition_logs')
+      .select('log_date, calories, protein_g')
+      .eq('user_id', session.user.id)
+      .gte('log_date', cutoff);
+
+    if (!data) return;
+    const byDate = new Map<string, { calories: number; proteinG: number }>();
+    for (const row of data as Array<{ log_date: string; calories: number; protein_g: number }>) {
+      const curDay = byDate.get(row.log_date) ?? { calories: 0, proteinG: 0 };
+      curDay.calories += Number(row.calories || 0);
+      curDay.proteinG += Number(row.protein_g || 0);
+      byDate.set(row.log_date, curDay);
+    }
+    setDailyNutrition(
+      Array.from(byDate.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([date, v]) => ({ date, calories: Math.round(v.calories), proteinG: Math.round(v.proteinG) }))
+    );
+  }, [session?.user, client.isDemo]);
+
+  useEffect(() => {
+    loadNutritionHistory();
+  }, [loadNutritionHistory]);
 
   const cur = client.snapshots.current;
   const peak = client.snapshots.peak;
 
   const physiology = useMemo(
-    () => runPhysiologyEngine(client, benchmark, latestOverride),
-    [client, benchmark, latestOverride]
+    () => runPhysiologyEngine(client, benchmark, latestOverride, dailyNutrition),
+    [client, benchmark, latestOverride, dailyNutrition]
   );
 
   const activeWeight = latestOverride?.weight ?? cur.weight;
@@ -180,11 +213,17 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
             </div>
             <div className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 text-right">
               <div className="text-[9px] font-mono-num uppercase tracking-wider text-slate-400">
-                Hall/Forbes TDEE
+                {physiology.adaptiveTdee.status === 'calibrated'
+                  ? 'Adaptive TDEE ✓'
+                  : `Hall/Forbes TDEE (${physiology.adaptiveTdee.validLoggedDays}/${physiology.adaptiveTdee.requiredDays}d)`}
               </div>
               <div className="text-sm font-mono-num font-bold text-emerald-300">
-                {physiology.defaultTrajectory.baselineTdee.toLocaleString()}
-                <span className="text-[10px] font-normal text-slate-400 ml-1">kcal</span>
+                {physiology.adaptiveTdee.activeTdeeKcal.toLocaleString()}
+                <span className="text-[10px] font-normal text-slate-400 ml-1">
+                  {physiology.adaptiveTdee.deltaVsModelKcal !== null
+                    ? `(${physiology.adaptiveTdee.deltaVsModelKcal >= 0 ? '+' : ''}${physiology.adaptiveTdee.deltaVsModelKcal})`
+                    : 'kcal'}
+                </span>
               </div>
             </div>
           </div>
@@ -248,6 +287,7 @@ export const OverviewTab: React.FC<OverviewTabProps> = ({
         benchmark={benchmark}
         coachSummary={physiology.coachSummary}
         onOpenVault={onOpenVault}
+        onNutritionChanged={loadNutritionHistory}
       />
 
       {/* HERO: BIONIC STATUS & PHYSIQUE GAP */}

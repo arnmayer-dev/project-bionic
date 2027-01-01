@@ -136,10 +136,29 @@ export interface AnonymizedCoachSummary {
   }>;
 }
 
+export interface DailyNutritionPoint {
+  date: string;
+  calories: number;
+  proteinG: number;
+}
+
+export interface AdaptiveTdeeCalibration {
+  status: 'calibrated' | 'calibrating';
+  validLoggedDays: number;
+  requiredDays: number;
+  avgLoggedCalories: number | null;
+  predictedTdeeKcal: number;
+  observedTdeeKcal: number | null;
+  activeTdeeKcal: number;
+  deltaVsModelKcal: number | null;
+  blendWeight: number; // 0..1 (reaches 1.0 at 14+ valid logged days)
+}
+
 export interface PhysiologyAnalysis {
   trends: BodyCompTrendSummary;
   readiness: DailyReadinessSummary;
   defaultTrajectory: HallForbesSimulationResult;
+  adaptiveTdee: AdaptiveTdeeCalibration;
   bottlenecks: BottleneckLever[];
   coachSummary: AnonymizedCoachSummary;
 }
@@ -721,13 +740,87 @@ export function computeBottlenecks(
 }
 
 /**
+ * Closed-Loop Adaptive TDEE Calibration:
+ * Compares recent logged daily calories (>= 700 kcal/day) against the user's
+ * 7-day EMA weight/fat implied energy balance.
+ *
+ * Because any consistent +/-10% estimation bias in photo/voice logging shifts
+ * BOTH avgLoggedCalories and observedTdeeKcal in the same direction, targeting
+ * (activeTdeeKcal - deficit) mathematically cancels systematic logging bias.
+ */
+export function computeAdaptiveTdee(params: {
+  predictedTdeeKcal: number;
+  bmrKcal: number;
+  trends: BodyCompTrendSummary;
+  dailyNutrition?: DailyNutritionPoint[];
+}): AdaptiveTdeeCalibration {
+  const { predictedTdeeKcal, bmrKcal, trends, dailyNutrition = [] } = params;
+  const requiredDays = 7;
+
+  // Consider valid logged days in the last 28 days (ignore partial <700 kcal days)
+  const cutoffIso = new Date(Date.now() - 28 * 86400 * 1000).toISOString().slice(0, 10);
+  const validDays = dailyNutrition.filter((d) => d.date >= cutoffIso && d.calories >= 700);
+  const validLoggedDays = validDays.length;
+
+  const avgLoggedCalories =
+    validLoggedDays > 0
+      ? Math.round(validDays.reduce((s, d) => s + d.calories, 0) / validLoggedDays)
+      : null;
+
+  if (
+    validLoggedDays < requiredDays ||
+    avgLoggedCalories === null ||
+    trends.impliedDailyBalanceKcal === null
+  ) {
+    return {
+      status: 'calibrating',
+      validLoggedDays,
+      requiredDays,
+      avgLoggedCalories,
+      predictedTdeeKcal,
+      observedTdeeKcal: null,
+      activeTdeeKcal: predictedTdeeKcal,
+      deltaVsModelKcal: null,
+      blendWeight: 0,
+    };
+  }
+
+  // Observed TDEE = Average Intake - Implied Energy Balance
+  // (e.g. ate 2300 kcal, lost -500 kcal/day in tissue -> TDEE = 2800 kcal)
+  const rawObserved = avgLoggedCalories - trends.impliedDailyBalanceKcal;
+  const minSane = Math.round(Math.max(1300, bmrKcal * 1.12));
+  const maxSane = Math.round(Math.min(4800, bmrKcal * 2.25));
+  const observedTdeeKcal = Math.max(minSane, Math.min(maxSane, Math.round(rawObserved)));
+
+  // Smoothly ramp confidence from 50% at 7 logged days to 100% at 14+ logged days
+  const blendWeight = round(Math.min(1.0, 0.5 + ((validLoggedDays - requiredDays) / 7) * 0.5), 2);
+  const activeTdeeKcal = Math.round(
+    predictedTdeeKcal * (1 - blendWeight) + observedTdeeKcal * blendWeight
+  );
+  const deltaVsModelKcal = activeTdeeKcal - predictedTdeeKcal;
+
+  return {
+    status: 'calibrated',
+    validLoggedDays,
+    requiredDays,
+    avgLoggedCalories,
+    predictedTdeeKcal,
+    observedTdeeKcal,
+    activeTdeeKcal,
+    deltaVsModelKcal,
+    blendWeight,
+  };
+}
+
+/**
  * Master entry point: runs the complete deterministic Layer-1 Physiology Engine
- * for a client + selected target physique preset.
+ * for a client + selected target physique preset + optional recent nutrition logs.
  */
 export function runPhysiologyEngine(
   client: ClientDataset,
   benchmark: Benchmark,
-  latestOverride?: { weight: number; bfPct: number; muscleMass: number; date: string } | null
+  latestOverride?: { weight: number; bfPct: number; muscleMass: number; date: string } | null,
+  dailyNutrition?: DailyNutritionPoint[]
 ): PhysiologyAnalysis {
   const trends = computeBodyCompTrends(client, latestOverride);
   const readiness = computeDailyReadiness(client);
@@ -747,7 +840,21 @@ export function runPhysiologyEngine(
     stepsDaily: benchmark.stepsDaily,
   });
 
-  const bottlenecks = computeBottlenecks(client, benchmark, trends, readiness, defaultTrajectory);
+  const adaptiveTdee = computeAdaptiveTdee({
+    predictedTdeeKcal: defaultTrajectory.baselineTdee,
+    bmrKcal: client.snapshots.current.bmr || 1750,
+    trends,
+    dailyNutrition,
+  });
+
+  const calibratedIntakeKcal = Math.max(1350, adaptiveTdee.activeTdeeKcal - 450);
+  const effectiveTrajectory: HallForbesSimulationResult = {
+    ...defaultTrajectory,
+    baselineTdee: adaptiveTdee.activeTdeeKcal,
+    initialDailyIntake: calibratedIntakeKcal,
+  };
+
+  const bottlenecks = computeBottlenecks(client, benchmark, trends, readiness, effectiveTrajectory);
 
   const coachSummary: AnonymizedCoachSummary = {
     age: client.profile.age,
@@ -782,10 +889,10 @@ export function runPhysiologyEngine(
       bpDiastolic: client.snapshots.current.bpDiastolic,
     },
     trajectory: {
-      estimatedTdeeKcal: defaultTrajectory.baselineTdee,
-      recommendedIntakeKcal: defaultTrajectory.initialDailyIntake,
+      estimatedTdeeKcal: adaptiveTdee.activeTdeeKcal,
+      recommendedIntakeKcal: calibratedIntakeKcal,
       recommendedProteinG,
-      etaWeeks: defaultTrajectory.etaWeek,
+      etaWeeks: effectiveTrajectory.etaWeek,
     },
     topBottlenecks: bottlenecks.map((b) => ({
       category: b.category,
@@ -798,7 +905,8 @@ export function runPhysiologyEngine(
   return {
     trends,
     readiness,
-    defaultTrajectory,
+    defaultTrajectory: effectiveTrajectory,
+    adaptiveTdee,
     bottlenecks,
     coachSummary,
   };
